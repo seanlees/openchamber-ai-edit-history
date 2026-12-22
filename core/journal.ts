@@ -13,7 +13,7 @@ import { join, sep } from "node:path";
 import { journalDir, safeSessionId } from "./paths.js";
 import { toEditMeta } from "./stats.js";
 import type {
-  EditBody, JournalFileEntry, JournalHead, JournalHeadEntry,
+  EditBody, EditSnapshotRef, JournalFileEntry, JournalHead, JournalHeadEntry,
 } from "./types.js";
 
 /** 单文件超过 8MB 时轮转 */
@@ -419,4 +419,50 @@ export function readEditBodies(sessionId: string, keys: string[]): Record<string
     if (found >= want.size) break;
   }
   return bodies;
+}
+
+/**
+ * 按 key 查找本会话家族内各记录的快照引用（不读取 blob 内容）。
+ * 单次最多 50 个 key；未知/无快照的 key 返回空数组，保持返回形状稳定。
+ */
+export function findEditSnapshotRefs(sessionId: string, keys: string[]): Record<string, EditSnapshotRef[]> {
+  // 无原型对象：避免 "__proto__"/"constructor" 之类 key 触发原型链行为
+  const out: Record<string, EditSnapshotRef[]> = Object.create(null);
+  const want = new Set<string>();
+  if (Array.isArray(keys)) {
+    for (const k of keys) {
+      if (typeof k === "string" && k) want.add(k);
+      if (want.size >= 50) break;
+    }
+  }
+  if (want.size === 0) return out;
+  const { files } = resolveSessionFamily(sessionId);
+  let found = 0;
+  for (const f of files) {
+    const parsed = readJournalFile(f);
+    if (!parsed) continue;
+    for (let i = 0; i < parsed.metas.length; i++) {
+      const key = String(parsed.metas[i].key ?? "");
+      if (!key || !want.has(key) || out[key] !== undefined) continue;
+      const e = parsed.entries[i] as Record<string, unknown> | undefined;
+      const raw = Array.isArray(e?.snapshots) ? (e!.snapshots as unknown[]) : [];
+      const refs: EditSnapshotRef[] = [];
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const r = item as Record<string, unknown>;
+        if (typeof r.hash !== "string" || !/^[a-f0-9]{64}$/.test(r.hash)) continue;
+        refs.push({
+          path: typeof r.path === "string" ? r.path : "",
+          hash: r.hash,
+          size: typeof r.size === "number" ? r.size : 0,
+          gzSize: typeof r.gzSize === "number" ? r.gzSize : 0,
+        });
+      }
+      out[key] = refs;
+      found++;
+    }
+    if (found >= want.size) break;
+  }
+  for (const k of want) if (out[k] === undefined) out[k] = [];
+  return out;
 }

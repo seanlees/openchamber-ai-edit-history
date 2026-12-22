@@ -23,6 +23,11 @@ export function prefsFile(): string {
   return join(aiEditHistoryHome(), "ui-prefs.json");
 }
 
+/** 文件版本快照目录：<home>/snapshots（仅开启快照开关后由插件写入） */
+export function snapshotsDir(): string {
+  return join(aiEditHistoryHome(), "snapshots");
+}
+
 /** 会话名安全化：非 [A-Za-z0-9._-] 字符替换为 _ */
 export function safeSessionId(sessionId: unknown): string {
   return String(sessionId ?? "").replace(/[^A-Za-z0-9._-]/g, "_");

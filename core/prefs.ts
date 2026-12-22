@@ -2,6 +2,7 @@
 // 每次调用都重新解析 home，支持测试覆盖环境变量。
 // 写入采用“同目录临时文件 + rename”原子替换，避免写到一半崩溃损坏偏好文件。
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { prefsFile } from "./paths.js";
 
@@ -37,6 +38,20 @@ export function savePrefs(prefs: Record<string, unknown>): void {
 export function getPref(key: string): unknown {
   const prefs = loadPrefs();
   return key in prefs ? (prefs[key] ?? null) : null;
+}
+
+/**
+ * 异步读取单个偏好（插件侧使用，避免同步文件 IO 阻塞事件循环）。
+ * 文件缺失、损坏或键不存在都返回 null；调用方按最安全默认值处理。
+ */
+export async function getPrefAsync(key: string): Promise<unknown> {
+  try {
+    const saved = JSON.parse(await readFile(prefsFile(), "utf8"));
+    if (saved && typeof saved === "object" && !Array.isArray(saved) && key in saved) {
+      return (saved as Record<string, unknown>)[key] ?? null;
+    }
+  } catch {}
+  return null;
 }
 
 /** 写入（value 为 null 时删除）单个偏好，返回写入后的值 */

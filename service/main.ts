@@ -3,7 +3,8 @@
 // 不启动子进程、不访问外部网络；所有请求（含 /health）都要 Bearer token。
 import http from "node:http";
 import {
-  getPref, journalDir, prefsFile, readEditBodies, readSessionEdits, setPref,
+  clearSnapshots, findEditSnapshotRefs, gcSnapshots, getPref, journalDir, prefsFile,
+  readEditBodies, readSessionEdits, readSnapshotBuffer, setPref, snapshotUsage, snapshotsDir,
 } from "../core/index.js";
 
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
@@ -16,6 +17,7 @@ if (!token) {
 const MAX_BODY_BYTES = 2_000_000; // 请求体上限 2MB
 const MAX_KEYS = 500; // /edit-bodies 最多 500 个 key
 const BODY_BATCH = 200; // core.readEditBodies 单次上限
+const MAX_SNAPSHOT_KEYS = 10; // /snapshots 单次最多 10 个记录 key（面板实际逐个按需取）
 
 type JsonObject = Record<string, any>;
 
@@ -92,8 +94,54 @@ const route = async (method: string, path: string, body: string): Promise<Record
     }
   }
 
+  if (method === "POST" && path === "/snapshots") {
+    // 按记录 key 读取关联的文件版本快照内容（只允许本会话家族内记录引用的 hash）
+    const parsed = parseJsonObject(body);
+    if (!parsed.ok) return { error: "bad json body" };
+    const input = parsed.value;
+    const sessionId = String(input.sessionId ?? "");
+    if (!sessionId) return { error: "sessionId required" };
+    const rawKeys = Array.isArray(input.keys) ? input.keys.slice(0, MAX_SNAPSHOT_KEYS) : [];
+    const keys = rawKeys.map((k: unknown) => String(k ?? "")).filter(Boolean);
+    const refsByKey = findEditSnapshotRefs(sessionId, keys);
+    // 无原型对象：key 来自请求体，避免 "__proto__"/"constructor" 命中原型链
+    const snapshots: Record<string, unknown[]> = Object.create(null);
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(snapshots, key)) continue;
+      const list: unknown[] = [];
+      for (const ref of refsByKey[key] ?? []) {
+        const buf = await readSnapshotBuffer(ref.hash);
+        if (buf === null) {
+          list.push({ path: ref.path, hash: ref.hash, size: ref.size, gzSize: ref.gzSize, missing: true });
+        } else {
+          list.push({ path: ref.path, hash: ref.hash, size: ref.size, gzSize: ref.gzSize, missing: false, content: buf.toString("utf8") });
+        }
+      }
+      snapshots[key] = list;
+    }
+    return { ok: true, snapshots };
+  }
+
+  if (method === "POST" && path === "/snapshots/clear") {
+    // 清理扩展自己的快照存储：mode="gc" 只删未被引用的 blob；mode="all" 清空快照目录
+    const parsed = parseJsonObject(body);
+    if (!parsed.ok) return { error: "bad json body" };
+    const input = parsed.value;
+    const mode = String(input.mode ?? "gc");
+    if (mode !== "gc" && mode !== "all") return { error: "bad mode" };
+    const result = mode === "all" ? await clearSnapshots() : await gcSnapshots();
+    const usage = await snapshotUsage();
+    return { ok: true, removed: result.removed, bytes: result.bytes, usage };
+  }
+
   if (method === "POST" && path === "/info") {
-    return { journalDir: journalDir(), prefsFile: prefsFile() };
+    return {
+      journalDir: journalDir(),
+      prefsFile: prefsFile(),
+      snapshotsDir: snapshotsDir(),
+      snapshotsEnabled: getPref("snapshotsEnabled") === true,
+      snapshotsUsage: await snapshotUsage(),
+    };
   }
 
   return null;

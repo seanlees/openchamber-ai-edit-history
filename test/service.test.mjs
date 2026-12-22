@@ -2,10 +2,12 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { repoRoot } from "./helpers.mjs";
 
 const TOKEN = "test-token";
@@ -15,6 +17,14 @@ let port = 0;
 let base = "";
 let child = null;
 let stderr = "";
+// 快照测试数据（在 before 中填充）
+const snapV1 = "line1\nline2\n";
+const snapV2 = "line1\nline2 changed\nline3\n";
+const snapOrphan = "orphan content\n";
+let snapHash1 = "";
+let snapHash2 = "";
+let snapOrphanHash = "";
+let snapBlobOrphan = "";
 
 function getFreePort() {
   return new Promise((resolvePort, reject) => {
@@ -106,6 +116,41 @@ before(async () => {
   }
   writeFileSync(join(dir, "svc-cap.jsonl"), capLines.join("\n") + "\n", "utf8");
 
+  // 快照数据：snapshots/<sha256>.gz；其中 orphan 未被任何记录引用且 mtime 超过保护期
+  const snapDir = join(home, "snapshots");
+  mkdirSync(snapDir, { recursive: true });
+  const makeBlob = (text) => {
+    const buf = Buffer.from(text, "utf8");
+    const hash = createHash("sha256").update(buf).digest("hex");
+    const gz = gzipSync(buf);
+    writeFileSync(join(snapDir, `${hash}.gz`), gz);
+    return { hash, gz };
+  };
+  const blob1 = makeBlob(snapV1);
+  const blob2 = makeBlob(snapV2);
+  const blobOrphan = makeBlob(snapOrphan);
+  snapHash1 = blob1.hash;
+  snapHash2 = blob2.hash;
+  snapOrphanHash = blobOrphan.hash;
+  snapBlobOrphan = join(snapDir, `${snapOrphanHash}.gz`);
+  const oldTime = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(snapBlobOrphan, oldTime, oldTime);
+  const snapLines = [
+    {
+      ...mainRec, sessionId: "svc-snap", parentId: null, ts: 3000, callId: "call-snap-1",
+      files: ["a.txt"], snapshots: [{ path: "a.txt", hash: snapHash1, size: Buffer.byteLength(snapV1), gzSize: blob1.gz.length }],
+    },
+    {
+      ...mainRec, sessionId: "svc-snap", parentId: null, ts: 3001, callId: "call-snap-2",
+      files: ["a.txt", "gone.txt"], snapshots: [
+        { path: "a.txt", hash: snapHash2, size: Buffer.byteLength(snapV2), gzSize: blob2.gz.length },
+        { path: "gone.txt", hash: "f".repeat(64), size: 5, gzSize: 5 },
+        { path: "bad.txt", hash: "../outside" },
+      ],
+    },
+  ];
+  writeFileSync(join(dir, "svc-snap.jsonl"), snapLines.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
   port = await getFreePort();
   base = `http://127.0.0.1:${port}`;
   child = spawn(process.execPath, [serviceMain], {
@@ -163,14 +208,16 @@ test("GET /health：200 JSON {\"ok\":true}，带 Content-Type", async () => {
   assert.deepEqual(r.json, { ok: true });
 });
 
-test("POST /info：返回当前 home 下的 journalDir 与 prefsFile", async () => {
+test("POST /info：返回 journalDir / prefsFile / 快照目录与占用", async () => {
   const r = await post("/info", {});
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("content-type"), "application/json");
-  assert.deepEqual(r.json, {
-    journalDir: join(home, "edits"),
-    prefsFile: join(home, "ui-prefs.json"),
-  });
+  assert.equal(r.json.journalDir, join(home, "edits"));
+  assert.equal(r.json.prefsFile, join(home, "ui-prefs.json"));
+  assert.equal(r.json.snapshotsDir, join(home, "snapshots"));
+  assert.equal(r.json.snapshotsEnabled, false);
+  assert.equal(r.json.snapshotsUsage.files, 3);
+  assert.ok(r.json.snapshotsUsage.bytes > 0);
 });
 
 test("POST /session-edits：metaOnly 元数据、ts 倒序、家族归并、fingerprint 与 unchanged", async () => {
@@ -338,6 +385,85 @@ test("POST /pref：读写删、类型校验、key 清洗与截断、落盘 ui-pr
   const s16001 = await post("/pref", { key: "s16k1", value: "x".repeat(16_001) });
   assert.deepEqual(s16001.json, { error: "value too large" });
   assert.equal("s16k1" in JSON.parse(readFileSync(prefsPath, "utf8")), false);
+});
+
+test("POST /snapshots：按会话家族读取快照正文，缺失/非法 hash 与 key 上限", async () => {
+  assert.deepEqual((await post("/snapshots", "{oops")).json, { error: "bad json body" });
+  assert.deepEqual((await post("/snapshots", { keys: ["c:call-snap-1"] })).json, { error: "sessionId required" });
+
+  const r = await post("/snapshots", { sessionId: "svc-snap", keys: ["c:call-snap-1", "c:call-snap-2", "c:nope", ""] });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.snapshots["c:call-snap-1"].length, 1);
+  const first = r.json.snapshots["c:call-snap-1"][0];
+  assert.equal(first.missing, false);
+  assert.equal(first.path, "a.txt");
+  assert.equal(first.content, snapV1);
+  assert.equal(first.hash, snapHash1);
+  const second = r.json.snapshots["c:call-snap-2"];
+  assert.equal(second.length, 2, "非法 hash 引用被忽略");
+  assert.equal(second[0].content, snapV2);
+  assert.equal(second[0].missing, false);
+  assert.equal(second[1].path, "gone.txt");
+  assert.equal(second[1].missing, true);
+  assert.equal("content" in second[1], false);
+  assert.deepEqual(r.json.snapshots["c:nope"], []);
+
+  // 跨会话隔离：非本会话家族的 key 不可见
+  const other = await post("/snapshots", { sessionId: "svc/main", keys: ["c:call-snap-1"] });
+  assert.deepEqual(other.json, { ok: true, snapshots: { "c:call-snap-1": [] } });
+  // 无快照字段的记录返回空数组
+  const noSnap = await post("/snapshots", { sessionId: "svc/main", keys: ["c:call-1"] });
+  assert.deepEqual(noSnap.json, { ok: true, snapshots: { "c:call-1": [] } });
+  // 单次最多 10 个 key
+  const many = Array.from({ length: 12 }, (_, i) => `c:k${i}`);
+  const capped = await post("/snapshots", { sessionId: "svc-snap", keys: many });
+  assert.equal(Object.keys(capped.json.snapshots).length, 10);
+  assert.equal(capped.json.snapshots["c:k10"], undefined);
+  // 只读边界：GET 不可用；key 不能绕过家族记录读取任意路径
+  const getSnap = await get("/snapshots");
+  assert.equal(getSnap.status, 404);
+  const traversal = await post("/snapshots", { sessionId: "svc-snap", keys: ["../../etc/passwd", "c:call-snap-1"] });
+  assert.equal(traversal.json.ok, true);
+  assert.deepEqual(traversal.json.snapshots["../../etc/passwd"], []);
+  assert.equal(traversal.json.snapshots["c:call-snap-1"][0].content, snapV1);
+});
+
+test("POST /snapshots/clear：gc 只清未引用旧 blob，all 清空快照目录", async () => {
+  assert.deepEqual((await post("/snapshots/clear", "{oops")).json, { error: "bad json body" });
+  assert.deepEqual((await post("/snapshots/clear", { mode: "weird" })).json, { error: "bad mode" });
+
+  const gc = await post("/snapshots/clear", { mode: "gc" });
+  assert.equal(gc.json.ok, true);
+  assert.equal(gc.json.removed, 1);
+  assert.ok(gc.json.bytes > 0);
+  assert.equal(gc.json.usage.files, 2);
+  assert.equal(existsSync(snapBlobOrphan), false);
+  assert.equal(existsSync(join(home, "snapshots", `${snapHash1}.gz`)), true);
+  // 仍可读取被引用快照
+  const still = await post("/snapshots", { sessionId: "svc-snap", keys: ["c:call-snap-1"] });
+  assert.equal(still.json.snapshots["c:call-snap-1"][0].content, snapV1);
+  // 默认 mode=gc
+  const def = await post("/snapshots/clear", {});
+  assert.equal(def.json.ok, true);
+  assert.equal(def.json.removed, 0);
+  // all：清空所有快照；journal 记录保留，读取变为 missing
+  const all = await post("/snapshots/clear", { mode: "all" });
+  assert.equal(all.json.ok, true);
+  assert.equal(all.json.removed, 2);
+  assert.equal(all.json.usage.files, 0);
+  const afterAll = await post("/snapshots", { sessionId: "svc-snap", keys: ["c:call-snap-1"] });
+  assert.equal(afterAll.json.snapshots["c:call-snap-1"][0].missing, true);
+  // journal 记录未受影响
+  const edits = await post("/session-edits", { sessionId: "svc-snap", metaOnly: true });
+  assert.equal(edits.json.edits.length, 2);
+  assert.equal(edits.json.edits.find((e) => e.key === "c:call-snap-1").snapshots.length, 1);
+
+  // /info 反射 snapshotsEnabled 偏好
+  await post("/pref", { key: "snapshotsEnabled", value: true });
+  assert.equal((await post("/info", {})).json.snapshotsEnabled, true);
+  await post("/pref", { key: "snapshotsEnabled", value: null });
+  assert.equal((await post("/info", {})).json.snapshotsEnabled, false);
 });
 
 test("未知路由与禁用路由返回 404 {}", async () => {

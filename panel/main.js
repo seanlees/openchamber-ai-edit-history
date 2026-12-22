@@ -9709,6 +9709,374 @@ ${GUEST_UI_LOOK_CSS}`;
   _defineProperty(MarkdownIt, "StateInline", StateInline);
   var MarkdownItCallable = callable(MarkdownIt);
 
+  // node_modules/diff/libesm/diff/base.js
+  var Diff = class {
+    diff(oldStr, newStr, options = {}) {
+      let callback;
+      if (typeof options === "function") {
+        callback = options;
+        options = {};
+      } else if ("callback" in options) {
+        callback = options.callback;
+      }
+      const oldString = this.castInput(oldStr, options);
+      const newString = this.castInput(newStr, options);
+      const oldTokens = this.removeEmpty(this.tokenize(oldString, options));
+      const newTokens = this.removeEmpty(this.tokenize(newString, options));
+      return this.diffWithOptionsObj(oldTokens, newTokens, options, callback);
+    }
+    diffWithOptionsObj(oldTokens, newTokens, options, callback) {
+      var _a;
+      const done = (value) => {
+        value = this.postProcess(value, options);
+        if (callback) {
+          setTimeout(function() {
+            callback(value);
+          }, 0);
+          return void 0;
+        } else {
+          return value;
+        }
+      };
+      const newLen = newTokens.length, oldLen = oldTokens.length;
+      let editLength = 1;
+      let maxEditLength = newLen + oldLen;
+      if (options.maxEditLength != null) {
+        maxEditLength = Math.min(maxEditLength, options.maxEditLength);
+      }
+      const maxExecutionTime = (_a = options.timeout) !== null && _a !== void 0 ? _a : Infinity;
+      const abortAfterTimestamp = Date.now() + maxExecutionTime;
+      const bestPath = [{ oldPos: -1, lastComponent: void 0 }];
+      let newPos = this.extractCommon(bestPath[0], newTokens, oldTokens, 0, options);
+      if (bestPath[0].oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
+        return done(this.buildValues(bestPath[0].lastComponent, newTokens, oldTokens));
+      }
+      let minDiagonalToConsider = -Infinity, maxDiagonalToConsider = Infinity;
+      const execEditLength = () => {
+        for (let diagonalPath = Math.max(minDiagonalToConsider, -editLength); diagonalPath <= Math.min(maxDiagonalToConsider, editLength); diagonalPath += 2) {
+          let basePath;
+          const removePath = bestPath[diagonalPath - 1], addPath = bestPath[diagonalPath + 1];
+          if (removePath) {
+            bestPath[diagonalPath - 1] = void 0;
+          }
+          let canAdd = false;
+          if (addPath) {
+            const addPathNewPos = addPath.oldPos - diagonalPath;
+            canAdd = addPath && 0 <= addPathNewPos && addPathNewPos < newLen;
+          }
+          const canRemove = removePath && removePath.oldPos + 1 < oldLen;
+          if (!canAdd && !canRemove) {
+            bestPath[diagonalPath] = void 0;
+            continue;
+          }
+          if (!canRemove || canAdd && removePath.oldPos < addPath.oldPos) {
+            basePath = this.addToPath(addPath, true, false, 0, options);
+          } else {
+            basePath = this.addToPath(removePath, false, true, 1, options);
+          }
+          newPos = this.extractCommon(basePath, newTokens, oldTokens, diagonalPath, options);
+          if (basePath.oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
+            return done(this.buildValues(basePath.lastComponent, newTokens, oldTokens)) || true;
+          } else {
+            bestPath[diagonalPath] = basePath;
+            if (basePath.oldPos + 1 >= oldLen) {
+              maxDiagonalToConsider = Math.min(maxDiagonalToConsider, diagonalPath - 1);
+            }
+            if (newPos + 1 >= newLen) {
+              minDiagonalToConsider = Math.max(minDiagonalToConsider, diagonalPath + 1);
+            }
+          }
+        }
+        editLength++;
+      };
+      if (callback) {
+        (function exec() {
+          setTimeout(function() {
+            if (editLength > maxEditLength || Date.now() > abortAfterTimestamp) {
+              return callback(void 0);
+            }
+            if (!execEditLength()) {
+              exec();
+            }
+          }, 0);
+        })();
+      } else {
+        while (editLength <= maxEditLength && Date.now() <= abortAfterTimestamp) {
+          const ret = execEditLength();
+          if (ret) {
+            return ret;
+          }
+        }
+      }
+    }
+    addToPath(path, added, removed, oldPosInc, options) {
+      const last = path.lastComponent;
+      if (last && !options.oneChangePerToken && last.added === added && last.removed === removed) {
+        return {
+          oldPos: path.oldPos + oldPosInc,
+          lastComponent: { count: last.count + 1, added, removed, previousComponent: last.previousComponent }
+        };
+      } else {
+        return {
+          oldPos: path.oldPos + oldPosInc,
+          lastComponent: { count: 1, added, removed, previousComponent: last }
+        };
+      }
+    }
+    extractCommon(basePath, newTokens, oldTokens, diagonalPath, options) {
+      const newLen = newTokens.length, oldLen = oldTokens.length;
+      let oldPos = basePath.oldPos, newPos = oldPos - diagonalPath, commonCount = 0;
+      while (newPos + 1 < newLen && oldPos + 1 < oldLen && this.equals(oldTokens[oldPos + 1], newTokens[newPos + 1], options)) {
+        newPos++;
+        oldPos++;
+        commonCount++;
+        if (options.oneChangePerToken) {
+          basePath.lastComponent = { count: 1, previousComponent: basePath.lastComponent, added: false, removed: false };
+        }
+      }
+      if (commonCount && !options.oneChangePerToken) {
+        basePath.lastComponent = { count: commonCount, previousComponent: basePath.lastComponent, added: false, removed: false };
+      }
+      basePath.oldPos = oldPos;
+      return newPos;
+    }
+    equals(left, right, options) {
+      if (options.comparator) {
+        return options.comparator(left, right);
+      } else {
+        return left === right || !!options.ignoreCase && left.toLowerCase() === right.toLowerCase();
+      }
+    }
+    removeEmpty(array) {
+      const ret = [];
+      for (let i = 0; i < array.length; i++) {
+        if (array[i]) {
+          ret.push(array[i]);
+        }
+      }
+      return ret;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    castInput(value, options) {
+      return value;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    tokenize(value, options) {
+      return Array.from(value);
+    }
+    join(chars) {
+      return chars.join("");
+    }
+    postProcess(changeObjects, options) {
+      return changeObjects;
+    }
+    get useLongestToken() {
+      return false;
+    }
+    buildValues(lastComponent, newTokens, oldTokens) {
+      const components = [];
+      let nextComponent;
+      while (lastComponent) {
+        components.push(lastComponent);
+        nextComponent = lastComponent.previousComponent;
+        delete lastComponent.previousComponent;
+        lastComponent = nextComponent;
+      }
+      components.reverse();
+      const componentLen = components.length;
+      let componentPos = 0, newPos = 0, oldPos = 0;
+      for (; componentPos < componentLen; componentPos++) {
+        const component = components[componentPos];
+        if (!component.removed) {
+          if (!component.added && this.useLongestToken) {
+            let value = newTokens.slice(newPos, newPos + component.count);
+            value = value.map(function(value2, i) {
+              const oldValue = oldTokens[oldPos + i];
+              return oldValue.length > value2.length ? oldValue : value2;
+            });
+            component.value = this.join(value);
+          } else {
+            component.value = this.join(newTokens.slice(newPos, newPos + component.count));
+          }
+          newPos += component.count;
+          if (!component.added) {
+            oldPos += component.count;
+          }
+        } else {
+          component.value = this.join(oldTokens.slice(oldPos, oldPos + component.count));
+          oldPos += component.count;
+        }
+      }
+      return components;
+    }
+  };
+
+  // node_modules/diff/libesm/diff/line.js
+  var LineDiff = class extends Diff {
+    constructor() {
+      super(...arguments);
+      this.tokenize = tokenize;
+    }
+    equals(left, right, options) {
+      if (options.ignoreWhitespace) {
+        if (!options.newlineIsToken || !left.includes("\n")) {
+          left = left.trim();
+        }
+        if (!options.newlineIsToken || !right.includes("\n")) {
+          right = right.trim();
+        }
+      } else if (options.ignoreNewlineAtEof && !options.newlineIsToken) {
+        if (left.endsWith("\n")) {
+          left = left.slice(0, -1);
+        }
+        if (right.endsWith("\n")) {
+          right = right.slice(0, -1);
+        }
+      }
+      return super.equals(left, right, options);
+    }
+  };
+  var lineDiff = new LineDiff();
+  function diffLines(oldStr, newStr, options) {
+    return lineDiff.diff(oldStr, newStr, options);
+  }
+  function tokenize(value, options) {
+    if (options.stripTrailingCr) {
+      value = value.replace(/\r\n/g, "\n");
+    }
+    const retLines = [], linesAndNewlines = value.split(/(\n|\r\n)/);
+    if (!linesAndNewlines[linesAndNewlines.length - 1]) {
+      linesAndNewlines.pop();
+    }
+    for (let i = 0; i < linesAndNewlines.length; i++) {
+      const line = linesAndNewlines[i];
+      if (i % 2 && !options.newlineIsToken) {
+        retLines[retLines.length - 1] += line;
+      } else {
+        retLines.push(line);
+      }
+    }
+    return retLines;
+  }
+
+  // node_modules/diff/libesm/patch/create.js
+  function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHeader, newHeader, options) {
+    let optionsObj;
+    if (!options) {
+      optionsObj = {};
+    } else if (typeof options === "function") {
+      optionsObj = { callback: options };
+    } else {
+      optionsObj = options;
+    }
+    if (typeof optionsObj.context === "undefined") {
+      optionsObj.context = 4;
+    }
+    const context = optionsObj.context;
+    if (optionsObj.newlineIsToken) {
+      throw new Error("newlineIsToken may not be used with patch-generation functions, only with diffing functions");
+    }
+    if (!optionsObj.callback) {
+      return diffLinesResultToPatch(diffLines(oldStr, newStr, optionsObj));
+    } else {
+      const { callback } = optionsObj;
+      diffLines(oldStr, newStr, Object.assign(Object.assign({}, optionsObj), { callback: (diff) => {
+        const patch = diffLinesResultToPatch(diff);
+        callback(patch);
+      } }));
+    }
+    function diffLinesResultToPatch(diff) {
+      if (!diff) {
+        return;
+      }
+      diff.push({ value: "", lines: [] });
+      function contextLines(lines) {
+        return lines.map(function(entry) {
+          return " " + entry;
+        });
+      }
+      const hunks = [];
+      let oldRangeStart = 0, newRangeStart = 0, curRange = [], oldLine = 1, newLine = 1;
+      for (let i = 0; i < diff.length; i++) {
+        const current = diff[i], lines = current.lines || splitLines(current.value);
+        current.lines = lines;
+        if (current.added || current.removed) {
+          if (!oldRangeStart) {
+            const prev = diff[i - 1];
+            oldRangeStart = oldLine;
+            newRangeStart = newLine;
+            if (prev) {
+              curRange = context > 0 ? contextLines(prev.lines.slice(-context)) : [];
+              oldRangeStart -= curRange.length;
+              newRangeStart -= curRange.length;
+            }
+          }
+          for (const line of lines) {
+            curRange.push((current.added ? "+" : "-") + line);
+          }
+          if (current.added) {
+            newLine += lines.length;
+          } else {
+            oldLine += lines.length;
+          }
+        } else {
+          if (oldRangeStart) {
+            if (lines.length <= context * 2 && i < diff.length - 2) {
+              for (const line of contextLines(lines)) {
+                curRange.push(line);
+              }
+            } else {
+              const contextSize = Math.min(lines.length, context);
+              for (const line of contextLines(lines.slice(0, contextSize))) {
+                curRange.push(line);
+              }
+              const hunk = {
+                oldStart: oldRangeStart,
+                oldLines: oldLine - oldRangeStart + contextSize,
+                newStart: newRangeStart,
+                newLines: newLine - newRangeStart + contextSize,
+                lines: curRange
+              };
+              hunks.push(hunk);
+              oldRangeStart = 0;
+              newRangeStart = 0;
+              curRange = [];
+            }
+          }
+          oldLine += lines.length;
+          newLine += lines.length;
+        }
+      }
+      for (const hunk of hunks) {
+        for (let i = 0; i < hunk.lines.length; i++) {
+          if (hunk.lines[i].endsWith("\n")) {
+            hunk.lines[i] = hunk.lines[i].slice(0, -1);
+          } else {
+            hunk.lines.splice(i + 1, 0, "\\ No newline at end of file");
+            i++;
+          }
+        }
+      }
+      return {
+        oldFileName,
+        newFileName,
+        oldHeader,
+        newHeader,
+        hunks
+      };
+    }
+  }
+  function splitLines(text2) {
+    const hasTrailingNl = text2.endsWith("\n");
+    const result = text2.split("\n").map((line) => line + "\n");
+    if (hasTrailingNl) {
+      result.pop();
+    } else {
+      result.push(result.pop().slice(0, -1));
+    }
+    return result;
+  }
+
   // node_modules/highlight.js/es/languages/typescript.js
   var IDENT_RE = "[A-Za-z$_][0-9A-Za-z$_]*";
   var KEYWORDS = [
@@ -17580,6 +17948,13 @@ ${GUEST_UI_LOOK_CSS}`;
     }
   });
   var host = connectHost();
+  function showToast(kind, message) {
+    try {
+      const h2 = host;
+      if (typeof h2?.toast === "function") void h2.toast({ kind, message });
+    } catch {
+    }
+  }
   var root = document.querySelector("#root");
   function h(tag, attrs, ...children) {
     const el2 = document.createElement(tag);
@@ -17807,6 +18182,28 @@ ${GUEST_UI_LOOK_CSS}`;
       deleted += s.deleted;
     }
     return { added, deleted };
+  }
+  function makeTextFile(path, oldText, newText) {
+    const p = structuredPatch(path, path, oldText, newText, "", "", { context: 3 });
+    const hunks = [];
+    for (const hk of p.hunks || []) {
+      const lines = [];
+      for (const raw of hk.lines || []) {
+        if (typeof raw !== "string" || raw.startsWith("\\")) continue;
+        const t0 = raw.length ? raw[0] : " ";
+        const t = t0 === "+" ? "+" : t0 === "-" ? "-" : " ";
+        lines.push({ t, s: raw.slice(1) });
+      }
+      hunks.push({
+        header: `@@ -${hk.oldStart},${hk.oldLines} +${hk.newStart},${hk.newLines} @@`,
+        oldStart: Number(hk.oldStart),
+        oldCount: Number(hk.oldLines),
+        newStart: Number(hk.newStart),
+        newCount: Number(hk.newLines),
+        lines
+      });
+    }
+    return { path, kind: "text", hunks };
   }
   function pairHunk(hunk) {
     const rows = [];
@@ -18148,7 +18545,7 @@ ${GUEST_UI_LOOK_CSS}`;
     return sp;
   }
   async function loadPrefs() {
-    for (const key of ["leftWidth", "editsLayout", "editsBottomH", "defaultDiffView", "defaultWrap", "defaultMdPreview", "uiZoom"]) {
+    for (const key of ["leftWidth", "editsLayout", "editsBottomH", "defaultDiffView", "defaultWrap", "defaultMdPreview", "uiZoom", "showAllRounds", "snapshotsEnabled"]) {
       try {
         const r = await svc("/pref", { key });
         if (key === "leftWidth" && typeof r.value === "number" && r.value >= LEFT_MIN) leftWidth = r.value;
@@ -18160,12 +18557,18 @@ ${GUEST_UI_LOOK_CSS}`;
         if (key === "defaultWrap" && typeof r.value === "boolean") prefs.wrap = r.value;
         if (key === "defaultMdPreview" && typeof r.value === "boolean") prefs.mdPreview = r.value;
         if (key === "uiZoom" && typeof r.value === "number" && r.value >= 80 && r.value <= 150) uiZoom = r.value;
+        if (key === "showAllRounds" && typeof r.value === "boolean") showAllRounds = r.value;
+        if (key === "snapshotsEnabled" && typeof r.value === "boolean") snapshotsEnabled = r.value;
       } catch {
       }
     }
     applyFonts();
     applyZoom();
     applyWidths();
+    if (mounted && activeView === "edits") {
+      paintEditsLeft();
+      paintEditsRight();
+    }
   }
   function renderFileDiff(container, file, opts) {
     const stats = countChanges(file);
@@ -18459,6 +18862,8 @@ ${GUEST_UI_LOOK_CSS}`;
   var editsRight;
   var activeView = "edits";
   var prefs = { split: true, wrap: true, mdPreview: false };
+  var showAllRounds = true;
+  var snapshotsEnabled = false;
   var editsEntries = null;
   var editsLoading = false;
   var editsFetchError = null;
@@ -18505,6 +18910,11 @@ ${GUEST_UI_LOOK_CSS}`;
   var EDIT_BODY_CACHE_MAX = 300;
   var EDIT_TURN_BODY_CAP = 500;
   var editBodySeq = 0;
+  var fileDetailTab = "diff";
+  var versionSel = null;
+  var snapshotContentCache = /* @__PURE__ */ new Map();
+  var snapshotInflight = /* @__PURE__ */ new Map();
+  var SNAPSHOT_CACHE_MAX = 12;
   function relTo(p, base2) {
     if (!base2) return p;
     const norm = p.replace(/\//g, "\\"), b = base2.replace(/\//g, "\\").replace(/\\$/, "") + "\\";
@@ -19240,9 +19650,114 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     return true;
   }
-  function editFileKey(e) {
-    const files = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
-    return files.length ? resolvePath(files[0], dir) : "(\u672A\u89E3\u6790\u5230\u6587\u4EF6\u8DEF\u5F84)";
+  function normPathKey(p) {
+    const raw = String(p ?? "");
+    if (!raw) return "";
+    const abs = resolvePath(raw, dir) || raw;
+    return abs.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  }
+  function editFileKeys(e) {
+    const files = Array.isArray(e.files) ? e.files.map(String).filter(Boolean) : [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const f of files) {
+      const key = resolvePath(f, dir) || f;
+      const lk = normPathKey(key);
+      if (seen.has(lk)) continue;
+      seen.add(lk);
+      out.push(key);
+    }
+    if (out.length === 0) out.push("(\u672A\u89E3\u6790\u5230\u6587\u4EF6\u8DEF\u5F84)");
+    return out;
+  }
+  function snapshotRefsOf(e) {
+    const arr = Array.isArray(e?.snapshots) ? e.snapshots : [];
+    const out = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const r = item;
+      if (typeof r.hash !== "string" || !/^[a-f0-9]{64}$/.test(r.hash)) continue;
+      out.push({
+        path: String(r.path ?? ""),
+        hash: r.hash,
+        size: Number.isFinite(Number(r.size)) ? Number(r.size) : 0,
+        gzSize: Number.isFinite(Number(r.gzSize)) ? Number(r.gzSize) : 0
+      });
+    }
+    return out;
+  }
+  function snapshotRefForFile(e, fileKey) {
+    const target = normPathKey(fileKey);
+    if (!target) return null;
+    for (const r of snapshotRefsOf(e)) {
+      if (normPathKey(r.path) === target) return r;
+    }
+    return null;
+  }
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return Math.round(n) + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(1) + " MB";
+  }
+  function snapCacheKey(sid, hash) {
+    return `${sid}:${hash}`;
+  }
+  function putSnapshotContent(sid, hash, val) {
+    const k = snapCacheKey(sid, hash);
+    snapshotContentCache.delete(k);
+    snapshotContentCache.set(k, val);
+    while (snapshotContentCache.size > SNAPSHOT_CACHE_MAX) {
+      const oldest = snapshotContentCache.keys().next().value;
+      if (oldest === void 0) break;
+      snapshotContentCache.delete(oldest);
+    }
+  }
+  function peekSnapshotContent(hash) {
+    if (!sessionId) return { content: null, missing: true };
+    const k = snapCacheKey(sessionId, hash);
+    const hit = snapshotContentCache.get(k);
+    if (!hit) return void 0;
+    snapshotContentCache.delete(k);
+    snapshotContentCache.set(k, hit);
+    return hit;
+  }
+  function dropSnapshotContent(hash) {
+    if (!sessionId) return;
+    snapshotContentCache.delete(snapCacheKey(sessionId, hash));
+  }
+  function requestSnapshotContent(entryKey, hash, onDone) {
+    const sid = sessionId;
+    if (!sid || !entryKey || !hash) return;
+    const k = snapCacheKey(sid, hash);
+    if (snapshotContentCache.has(k)) {
+      onDone();
+      return;
+    }
+    let p = snapshotInflight.get(k);
+    if (!p) {
+      p = withTimeout(svc("/snapshots", { sessionId: sid, keys: [entryKey] }), 15e3).then((r) => {
+        if (!r || r.error) {
+          putSnapshotContent(sid, hash, { content: null, missing: false, error: String(r?.error ?? "\u8BFB\u53D6\u5FEB\u7167\u5931\u8D25") });
+          return;
+        }
+        const arr = Array.isArray(r.snapshots?.[entryKey]) ? r.snapshots[entryKey] : [];
+        const item = arr.find((x) => x && x.hash === hash);
+        if (!item || item.missing === true || typeof item.content !== "string") {
+          putSnapshotContent(sid, hash, { content: null, missing: true });
+        } else {
+          putSnapshotContent(sid, hash, { content: item.content, missing: false });
+        }
+      }, (e) => {
+        putSnapshotContent(sid, hash, { content: null, missing: false, error: String(e?.message ?? e) });
+      }).finally(() => {
+        snapshotInflight.delete(k);
+      });
+      snapshotInflight.set(k, p);
+    }
+    void p.then(() => {
+      if (sessionId === sid && editsGroupBy === "file" && fileDetailTab === "versions" && activeView === "edits") onDone();
+    });
   }
   function filePathsText(files) {
     const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
@@ -19438,15 +19953,19 @@ ${GUEST_UI_LOOK_CSS}`;
     if (editsGroupBy === "file") {
       const order = [];
       const byFile = /* @__PURE__ */ new Map();
+      const orderByLower = /* @__PURE__ */ new Map();
       for (const i of shown) {
-        const k = editFileKey(edits[i]);
-        let arr = byFile.get(k);
-        if (!arr) {
-          arr = [];
-          byFile.set(k, arr);
-          order.push(k);
+        for (const rawKey of editFileKeys(edits[i])) {
+          const lk = normPathKey(rawKey);
+          let k = orderByLower.get(lk);
+          if (k === void 0) {
+            k = rawKey;
+            orderByLower.set(lk, k);
+            order.push(k);
+            byFile.set(k, []);
+          }
+          byFile.get(k).push(i);
         }
-        arr.push(i);
       }
       for (const key of order) {
         const idxs = byFile.get(key);
@@ -19461,11 +19980,17 @@ ${GUEST_UI_LOOK_CSS}`;
         const kind0 = editKind(first);
         const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
         const agents = Array.from(new Set(idxs.map((i) => childAgentName(edits[i])).filter((x) => !!x)));
+        const selected = !!fileSelKey && normPathKey(fileSelKey) === normPathKey(key);
         body.appendChild(h(
           "button",
-          { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} \u8D77 \xB7 \u5171 ${idxs.length} \u8F6E\u4FEE\u6539${sp.parent ? ` \xB7 ${sp.parent}` : ""}`, onClick: () => {
+          { class: "svc-card" + (selected ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} \u8D77 \xB7 \u5171 ${idxs.length} \u8F6E\u4FEE\u6539${sp.parent ? ` \xB7 ${sp.parent}` : ""}`, onClick: () => {
+            const changed = !fileSelKey || normPathKey(fileSelKey) !== normPathKey(key);
             fileSelKey = key;
             editsSelected = null;
+            if (changed) {
+              fileDetailTab = "diff";
+              versionSel = null;
+            }
             paintEditsBody();
             paintEditsFileRight();
             trackViewStateChange(sessionId, true);
@@ -19805,6 +20330,146 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   var fileRoundsFor = null;
   var fileRoundCallId = null;
+  function pickFileForSelection(files, key) {
+    if (!files.length) return void 0;
+    if (!key) return files[0];
+    const target = normPathKey(key);
+    return files.find((f) => normPathKey(f.path) === target) || files[0];
+  }
+  function versionsForFile(rounds, fileKey) {
+    const edits = editsEntries ?? [];
+    const out = [];
+    for (let p = rounds.length - 1; p >= 0; p--) {
+      const i = rounds[p];
+      const e = edits[i];
+      if (!e || e.deleted) continue;
+      const ref = snapshotRefForFile(e, fileKey);
+      if (!ref) continue;
+      const entryKey = entryKeyOf(e);
+      if (!entryKey) continue;
+      out.push({
+        idx: i,
+        entryKey,
+        callId: String(e.callId ?? ""),
+        ts: Number(e.ts ?? 0),
+        tool: String(e.tool ?? "?"),
+        ref,
+        v: out.length + 1
+      });
+    }
+    return out;
+  }
+  function renderFileVersions(content, fileKey, rounds, versions, curEntry, repaint) {
+    clear(content);
+    if (versions.length === 0) {
+      const msg = snapshotsEnabled ? "\u8BE5\u6587\u4EF6\u65E0\u5FEB\u7167\uFF1A\u4FEE\u6539\u53EF\u80FD\u53D1\u751F\u5728\u5F00\u542F\u201C\u4FDD\u5B58\u5B8C\u6574\u6587\u4EF6\u7248\u672C\u5FEB\u7167\u201D\u4E4B\u524D\uFF0C\u6216\u6587\u4EF6\u88AB\u8DF3\u8FC7\uFF08\u4E8C\u8FDB\u5236\u3001\u8D85\u8FC7 512 KB \u6216\u8BFB\u53D6\u5931\u8D25\uFF09\u3002" : "\u8BE5\u6587\u4EF6\u65E0\u5FEB\u7167\uFF1A\u5F53\u524D\u672A\u5F00\u542F\u201C\u4FDD\u5B58\u5B8C\u6574\u6587\u4EF6\u7248\u672C\u5FEB\u7167\u201D\uFF08\u53EF\u5728\u8BBE\u7F6E\u4E2D\u5F00\u542F\uFF1B\u5F00\u542F\u540E\u4EC5\u5BF9\u4E4B\u540E\u7ECF\u8FC7\u63D2\u4EF6\u7684\u6587\u672C\u4FEE\u6539\u4FDD\u5B58\u7248\u672C\uFF09\u3002";
+      content.appendChild(h("div", { class: "svc-file-note" }, msg));
+      return;
+    }
+    const hashSet = new Set(versions.map((v2) => v2.ref.hash));
+    const curRef = snapshotRefForFile(curEntry, fileKey);
+    let vs = versionSel && versionSel.fileKey === fileKey ? versionSel : null;
+    if (!vs) {
+      const def = curRef && versions.find((v2) => v2.ref.hash === curRef.hash) || versions[versions.length - 1];
+      const ti = Math.max(0, versions.findIndex((v2) => v2.ref.hash === def.ref.hash));
+      vs = { fileKey, baseHash: versions[Math.max(0, ti - 1)].ref.hash, targetHash: def.ref.hash, full: false };
+      versionSel = vs;
+    } else {
+      if (!vs.baseHash || !hashSet.has(vs.baseHash)) vs.baseHash = versions[0].ref.hash;
+      if (!vs.targetHash || !hashSet.has(vs.targetHash)) vs.targetHash = versions[versions.length - 1].ref.hash;
+      versionSel = vs;
+    }
+    const baseV = versions.find((v2) => v2.ref.hash === vs.baseHash) ?? versions[0];
+    const targetV = versions.find((v2) => v2.ref.hash === vs.targetHash) ?? versions[versions.length - 1];
+    const bar = h("div", { class: "svc-toolbar" });
+    const buildVersionSelect = (current, onPick) => {
+      const sel = h("select", { class: "svc-verpick", onChange: (ev) => {
+        const val = ev.target.value;
+        if (val) onPick(val);
+      } });
+      for (const v2 of versions) {
+        const opt = document.createElement("option");
+        opt.value = v2.ref.hash;
+        opt.textContent = `v${v2.v} \xB7 ${v2.tool} \xB7 ${fullTime(v2.ts).slice(11)}`;
+        if (v2.ref.hash === current) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      return sel;
+    };
+    bar.appendChild(h("label", { class: "svc-verlabel" }, h("span", { class: "svc-note" }, "\u57FA\u51C6"), buildVersionSelect(vs.baseHash, (hash) => {
+      versionSel = { ...vs, baseHash: hash };
+      repaint();
+    })));
+    bar.appendChild(h("span", { class: "svc-note" }, "\u2192"));
+    bar.appendChild(h("label", { class: "svc-verlabel" }, h("span", { class: "svc-note" }, "\u76EE\u6807"), buildVersionSelect(vs.targetHash, (hash) => {
+      versionSel = { ...vs, targetHash: hash };
+      repaint();
+    })));
+    seg(bar, [
+      { label: "\u7248\u672C diff", on: !vs.full, onClick: () => {
+        versionSel = { ...vs, full: false };
+        repaint();
+      } },
+      { label: "\u76EE\u6807\u7248\u672C\u5168\u6587", on: vs.full, onClick: () => {
+        versionSel = { ...vs, full: true };
+        repaint();
+      } }
+    ]);
+    bar.appendChild(h("button", { class: "svc-btn svc-vercopy", type: "button", title: "\u590D\u5236\u76EE\u6807\u7248\u672C\u5B8C\u6574\u5185\u5BB9", onClick: () => {
+      const st = peekSnapshotContent(targetV.ref.hash);
+      if (!st || typeof st.content !== "string") {
+        void host.toast({ kind: "error", message: "\u76EE\u6807\u7248\u672C\u5185\u5BB9\u5C1A\u672A\u52A0\u8F7D\u6216\u4E0D\u53EF\u7528" });
+        return;
+      }
+      void copyTextToClipboard(st.content).then((ok) => {
+        void host.toast({ kind: ok ? "success" : "error", message: ok ? `\u5DF2\u590D\u5236 v${targetV.v} \u5B8C\u6574\u5185\u5BB9` : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
+      });
+    } }, "\u590D\u5236\u6B64\u7248\u672C"));
+    content.appendChild(bar);
+    if (versions.length < rounds.length) {
+      content.appendChild(h("div", { class: "svc-file-note" }, `\u8BE5\u6587\u4EF6\u5171 ${rounds.length} \u8F6E\uFF0C\u5176\u4E2D ${versions.length} \u8F6E\u6709\u5B8C\u6574\u5FEB\u7167\uFF1B\u5176\u4F59\u8F6E\u6B21\u65E0\u5FEB\u7167\uFF08\u529F\u80FD\u5F00\u542F\u524D\u6216\u91C7\u96C6\u88AB\u8DF3\u8FC7\uFF09\u3002`));
+    }
+    const needItems = /* @__PURE__ */ new Map();
+    for (const it of [baseV, targetV]) needItems.set(it.ref.hash, it);
+    let loading = false;
+    for (const it of needItems.values()) {
+      if (!peekSnapshotContent(it.ref.hash)) {
+        loading = true;
+        requestSnapshotContent(it.entryKey, it.ref.hash, repaint);
+      }
+    }
+    if (loading) {
+      content.appendChild(h("div", { class: "svc-empty" }, "\u6B63\u5728\u8BFB\u53D6\u7248\u672C\u5185\u5BB9\u2026"));
+      return;
+    }
+    const baseState = peekSnapshotContent(baseV.ref.hash);
+    const targetState = peekSnapshotContent(targetV.ref.hash);
+    const errMsg = baseState?.error || targetState?.error;
+    if (errMsg) {
+      content.appendChild(h("div", { class: "svc-error", style: "margin:0" }, "\u8BFB\u53D6\u7248\u672C\u5FEB\u7167\u5931\u8D25\uFF1A" + serviceErrorText(String(errMsg))));
+      content.appendChild(h("div", { class: "svc-row", style: "margin-top:6px" }, h("button", { class: "svc-btn", type: "button", onClick: () => {
+        for (const it of needItems.values()) dropSnapshotContent(it.ref.hash);
+        repaint();
+      } }, "\u91CD\u8BD5")));
+      return;
+    }
+    if (!baseState || !targetState || baseState.missing || targetState.missing || typeof baseState.content !== "string" || typeof targetState.content !== "string") {
+      content.appendChild(h("div", { class: "svc-file-note" }, "\u6240\u9009\u7248\u672C\u7684\u5FEB\u7167\u5DF2\u7F3A\u5931\u6216\u88AB\u6E05\u9664\uFF0C\u65E0\u6CD5\u5BF9\u6BD4\uFF1B\u53EF\u5207\u6362\u5230\u4ECD\u6709\u5FEB\u7167\u7684\u7248\u672C\u3002"));
+      return;
+    }
+    if (vs.full) {
+      content.appendChild(h("div", { class: "svc-file-note" }, `v${targetV.v}\uFF08${fullTime(targetV.ts)} \xB7 ${targetV.tool}\uFF09\u5B8C\u6574\u5185\u5BB9 \xB7 ${formatBytes(targetV.ref.size)}`));
+      content.appendChild(h("pre", { class: "svc-versionfull" }, targetState.content));
+      return;
+    }
+    content.appendChild(h("div", { class: "svc-file-note" }, `\u7248\u672C\u5BF9\u6BD4\uFF1Av${baseV.v}\uFF08\u57FA\u51C6\uFF09 \u2192 v${targetV.v}\uFF08\u76EE\u6807\uFF09`));
+    if (baseV.ref.hash === targetV.ref.hash) {
+      content.appendChild(h("div", { class: "svc-file-note" }, "\u4E24\u4E2A\u7248\u672C\u5185\u5BB9\u76F8\u540C\u3002"));
+      return;
+    }
+    const file = makeTextFile(fileKey, baseState.content, targetState.content);
+    renderFileDiff(content, file, { split: prefs.split, wrap: prefs.wrap, bare: true, mdPreview: false });
+  }
   function paintEditsFileRight() {
     detailNav = null;
     if (editsGroupBy !== "file") return;
@@ -19817,18 +20482,22 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     const edits = editsEntries ?? [];
     const rounds = [];
+    const targetKey = normPathKey(fileSelKey);
     edits.forEach((e, i) => {
-      if (editMatchesFilters(e) && editFileKey(e) === fileSelKey) rounds.push(i);
+      if (editMatchesFilters(e) && editFileKeys(e).some((k) => normPathKey(k) === targetKey)) rounds.push(i);
     });
     if (rounds.length === 0) {
       body.appendChild(h("div", { class: "svc-empty" }, "\u6CA1\u6709\u5339\u914D\u7684\u4FEE\u6539\u8F6E\u6B21\uFF08\u5F53\u524D\u8FC7\u6EE4\u6761\u4EF6\u4E0B\u8BE5\u6587\u4EF6\u65E0\u8BB0\u5F55\uFF09"));
       return;
     }
     const sp = splitPath(fileSelKey);
-    if (fileRoundsFor !== fileSelKey) {
+    if (!fileRoundsFor || normPathKey(fileRoundsFor) !== targetKey) {
       fileRoundsFor = fileSelKey;
       fileRoundCallId = null;
+      fileDetailTab = "diff";
+      versionSel = null;
     }
+    const versions = versionsForFile(rounds, fileSelKey);
     let added = 0, deleted = 0;
     const roundStats = rounds.map((i) => {
       const s = entryStats(edits[i], i);
@@ -19852,37 +20521,82 @@ ${GUEST_UI_LOOK_CSS}`;
     });
     const curLabel = labels[selPos] ?? { value: selPos, label: "", stats: "" };
     const pickRound = (pos) => {
-      fileRoundCallId = String(edits[rounds[pos]].callId ?? "");
+      const ee = edits[rounds[pos]];
+      fileRoundCallId = String(ee.callId ?? "");
+      if (fileDetailTab === "versions" && fileSelKey) {
+        const ref = snapshotRefForFile(ee, fileSelKey);
+        if (ref) {
+          const ti = versions.findIndex((v2) => v2.ref.hash === ref.hash);
+          if (ti >= 0) {
+            versionSel = {
+              fileKey: fileSelKey,
+              baseHash: versions[Math.max(0, ti - 1)].ref.hash,
+              targetHash: ref.hash,
+              full: versionSel?.full ?? false
+            };
+          }
+        }
+      }
       paintEditsFileRight();
       trackViewStateChange(sessionId);
     };
     const bar = h("div", { class: "svc-toolbar" });
-    bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
     seg(bar, [
-      { label: "\u5E76\u6392", on: prefs.split, onClick: () => {
-        prefs.split = true;
+      { label: "\u672C\u6B65 diff", on: fileDetailTab === "diff", onClick: () => {
+        fileDetailTab = "diff";
         paintEditsFileRight();
       } },
-      { label: "\u7EDF\u4E00", on: !prefs.split, onClick: () => {
-        prefs.split = false;
+      { label: "\u7248\u672C", on: fileDetailTab === "versions", onClick: () => {
+        fileDetailTab = "versions";
         paintEditsFileRight();
       } }
     ]);
-    const isMdFile = /\.(md|markdown)$/i.test(fileSelKey);
-    const inMdPreview = prefs.mdPreview && isMdFile;
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown \u6E32\u67D3\u9884\u89C8\u4E0B\u81EA\u52A8\u6362\u884C" : void 0, "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => {
-      const sc = editsRight.querySelector(".svc-detail");
-      if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop;
-      prefs.wrap = !prefs.wrap;
-      paintEditsFileRight();
-    } }, "\u6362\u884C"));
-    if (isMdFile) {
-      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u6309\u53D8\u66F4\u7247\u6BB5\u5C55\u793A\uFF0C\u5E76\u53E0\u52A0\u7EA2\u7EFF\u5757\u7EA7 diff \u9AD8\u4EAE\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
-        prefs.mdPreview = !prefs.mdPreview;
+    if (fileDetailTab === "diff" || versions.length > 0) {
+      if (!showAllRounds) bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
+      seg(bar, [
+        { label: "\u5E76\u6392", on: prefs.split, onClick: () => {
+          prefs.split = true;
+          paintEditsFileRight();
+        } },
+        { label: "\u7EDF\u4E00", on: !prefs.split, onClick: () => {
+          prefs.split = false;
+          paintEditsFileRight();
+        } }
+      ]);
+      const isMdFile = /\.(md|markdown)$/i.test(fileSelKey);
+      const inMdPreview = fileDetailTab === "diff" && prefs.mdPreview && isMdFile;
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown \u6E32\u67D3\u9884\u89C8\u4E0B\u81EA\u52A8\u6362\u884C" : void 0, "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => {
+        const sc = editsRight.querySelector(".svc-detail");
+        if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop;
+        prefs.wrap = !prefs.wrap;
         paintEditsFileRight();
-      } }, "\u9884\u89C8"));
+      } }, "\u6362\u884C"));
+      if (isMdFile && fileDetailTab === "diff") {
+        bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u6309\u53D8\u66F4\u7247\u6BB5\u5C55\u793A\uFF0C\u5E76\u53E0\u52A0\u7EA2\u7EFF\u5757\u7EA7 diff \u9AD8\u4EAE\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
+          prefs.mdPreview = !prefs.mdPreview;
+          paintEditsFileRight();
+        } }, "\u9884\u89C8"));
+      }
     }
     head.appendChild(bar);
+    if (showAllRounds) {
+      const list2 = h("div", { class: "svc-roundlist", role: "group", title: "\u5168\u90E8\u4FEE\u6539\u8F6E\u6B21\uFF08\u70B9\u51FB\u5207\u6362\uFF09" });
+      for (let p = total - 1; p >= 0; p--) {
+        const ee = edits[rounds[p]];
+        const st = roundStats[p];
+        const statsText = st.added || st.deleted ? ` +${st.added} \u2212${st.deleted}` : "";
+        list2.appendChild(h("button", {
+          class: "svc-roundchip" + (p === selPos ? " svc-on" : ""),
+          type: "button",
+          "data-round-callid": String(ee.callId ?? ""),
+          "data-round-index": String(p),
+          "aria-pressed": p === selPos ? "true" : "false",
+          title: `${fullTime(Number(ee.ts))}${statsText}`,
+          onClick: () => pickRound(p)
+        }, `\u7B2C ${total - p} \u8F6E \xB7 ${ee.tool || "?"} \xB7 ${smartWhenSec(Number(ee.ts))}`, statsText ? h("span", { class: "svc-roundstats" }, statsText) : null));
+      }
+      head.appendChild(list2);
+    }
     head.appendChild(h("div", { class: "svc-head-sub", title: fileSelKey }, fileSelKey));
     const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
     body.appendChild(content);
@@ -19901,6 +20615,12 @@ ${GUEST_UI_LOOK_CSS}`;
         content.appendChild(h("div", { class: "svc-file-note" }, "\u8BE5\u8F6E\u8BB0\u5F55\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u3002"));
         return;
       }
+      const liveEntry = editsEntries[liveIdx];
+      if (fileDetailTab === "versions") {
+        const liveVersions = versionsForFile(rounds, fileSelKey);
+        renderFileVersions(content, fileSelKey, rounds, liveVersions, liveEntry, () => paintEditsFileRight());
+        return;
+      }
       const err = firstBodyError([liveIdx]);
       const need = missingBodyKeys([liveIdx]);
       if (err || need.length > 0) {
@@ -19911,9 +20631,10 @@ ${GUEST_UI_LOOK_CSS}`;
         if (!err && need.length > 0) loadEditBodies(need, seq, paintRoundBody);
         return;
       }
-      const f = filesOfEdit(liveIdx)[0];
+      const parsedFiles = filesOfEdit(liveIdx);
+      const f = pickFileForSelection(parsedFiles, fileSelKey);
       if (!f) {
-        if (curEntry.deleted) {
+        if (liveEntry.deleted) {
           content.appendChild(h(
             "div",
             { class: "svc-empty" },
@@ -20051,15 +20772,86 @@ ${GUEST_UI_LOOK_CSS}`;
         rebuild();
       } }
     ]);
+    const roundsBlock = block2("\u591A\u8F6E\u4FEE\u6539\u5C55\u793A");
+    segRow(roundsBlock, [
+      { label: "\u5168\u90E8\u8F6E\u6B21", on: showAllRounds, onClick: () => {
+        showAllRounds = true;
+        saveSettingsPref("showAllRounds", true);
+        rebuild();
+      } },
+      { label: "\u5355\u8F6E\u4E0B\u62C9", on: !showAllRounds, onClick: () => {
+        showAllRounds = false;
+        saveSettingsPref("showAllRounds", false);
+        rebuild();
+      } }
+    ]);
+    roundsBlock.appendChild(h("div", { class: "svc-set-hint" }, "\u5F00\u542F\u540E\uFF0C\u6309\u6587\u4EF6\u89C6\u56FE\u53F3\u4FA7\u4F1A\u76F4\u63A5\u5217\u51FA\u8BE5\u6587\u4EF6\u7684\u5168\u90E8\u4FEE\u6539\u8F6E\u6B21\u65F6\u95F4\u7EBF\uFF08\u70B9\u51FB\u5207\u6362\uFF0C\u4ECD\u53EA\u6E32\u67D3\u9009\u4E2D\u8F6E\u6B21\u7684 diff\uFF09\uFF1B\u5173\u95ED\u540E\u4FDD\u7559\u5355\u8F6E\u4E0B\u62C9\u9009\u62E9\u5668\u3002\u4EC5\u5F71\u54CD\u754C\u9762\u663E\u793A\u3002"));
+    const snapBlock = block2("\u5B8C\u6574\u6587\u4EF6\u7248\u672C\u5FEB\u7167");
+    segRow(snapBlock, [
+      { label: "\u5F00\u542F", on: snapshotsEnabled, onClick: () => {
+        if (!snapshotsEnabled) {
+          snapshotsEnabled = true;
+          saveSettingsPref("snapshotsEnabled", true);
+          rebuild();
+        }
+      } },
+      { label: "\u5173\u95ED", on: !snapshotsEnabled, onClick: () => {
+        if (snapshotsEnabled) {
+          snapshotsEnabled = false;
+          saveSettingsPref("snapshotsEnabled", false);
+          rebuild();
+        }
+      } }
+    ]);
+    snapBlock.appendChild(h("div", { class: "svc-set-hint" }, "\u5F00\u542F\u540E\uFF0C\u63D2\u4EF6\u53EA\u5BF9\u4E4B\u540E\u7ECF\u8FC7\u5B83\u7684\u6587\u672C\u6587\u4EF6\u7F16\u8F91\u4FDD\u5B58\u6BCF\u8F6E\u4FEE\u6539\u540E\u7684\u5B8C\u6574\u5185\u5BB9\u5FEB\u7167\uFF08\u5355\u6587\u4EF6\u4E0A\u9650 512 KB\u3001\u603B\u91CF\u914D\u989D 200 MB\u3001\u8DF3\u8FC7\u4E8C\u8FDB\u5236\u3001\u6309\u5185\u5BB9\u53BB\u91CD gzip \u5B58\u50A8\uFF09\uFF0C\u4F9B\u6309\u6587\u4EF6\u89C6\u56FE\u7684\u201C\u7248\u672C\u5BF9\u6BD4\u201D\u67E5\u770B\u3001\u5BF9\u6BD4\u548C\u590D\u5236\u3002\u4E0D\u4F1A\u81EA\u52A8\u5199\u56DE\u78C1\u76D8\u6216\u56DE\u6EDA\uFF1B\u65E7\u8BB0\u5F55\u4E0E\u5173\u95ED\u671F\u95F4\u7684\u4FEE\u6539\u6CA1\u6709\u5FEB\u7167\u3002"));
+    const snapInfo = h("div", { class: "svc-set-hint" }, panelInfoCache?.snapshotsUsage ? `\u5FEB\u7167\u76EE\u5F55\uFF1A${panelInfoCache.snapshotsDir || "\uFF08\u672A\u77E5\uFF09"} \xB7 \u5DF2\u7528 ${formatBytes(Number(panelInfoCache.snapshotsUsage.bytes ?? 0))} / 200 MB\uFF08${Number(panelInfoCache.snapshotsUsage.files ?? 0)} \u4E2A\u53BB\u91CD\u7248\u672C\uFF09` : "\u6B63\u5728\u8BFB\u53D6\u5FEB\u7167\u5360\u7528\u2026");
+    snapBlock.appendChild(snapInfo);
+    const refreshSnapInfo = () => {
+      void svc("/info", {}).then((r) => {
+        if (r && !r.error) panelInfoCache = { ...panelInfoCache || {}, ...r };
+        if (!snapInfo.isConnected) return;
+        if (r && r.error) {
+          snapInfo.textContent = "\u5FEB\u7167\u5360\u7528\u8BFB\u53D6\u5931\u8D25\uFF1A" + serviceErrorText(r.error);
+          return;
+        }
+        const u = r?.snapshotsUsage;
+        snapInfo.textContent = `\u5FEB\u7167\u76EE\u5F55\uFF1A${r?.snapshotsDir || "\uFF08\u672A\u77E5\uFF09"} \xB7 \u5DF2\u7528 ${formatBytes(Number(u?.bytes ?? 0))} / 200 MB\uFF08${Number(u?.files ?? 0)} \u4E2A\u53BB\u91CD\u7248\u672C\uFF09`;
+      }, (e) => {
+        if (!snapInfo.isConnected) return;
+        snapInfo.textContent = "\u5FEB\u7167\u5360\u7528\u8BFB\u53D6\u5931\u8D25\uFF1A" + serviceErrorText(String(e?.message ?? e));
+      });
+    };
+    refreshSnapInfo();
+    snapBlock.appendChild(h("div", { class: "svc-set-row", style: "margin-top:6px" }, h("button", { class: "svc-btn", type: "button", title: "\u5220\u9664\u672A\u88AB\u4EFB\u4F55\u73B0\u5B58 journal \u8BB0\u5F55\u5F15\u7528\u7684\u5FEB\u7167\u6587\u4EF6\uFF1B\u4ECD\u88AB\u8BB0\u5F55\u5F15\u7528\u7684\u7248\u672C\u4F1A\u4FDD\u7559", onClick: (ev) => {
+      const btn = ev.currentTarget;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      void withTimeout(svc("/snapshots/clear", { mode: "gc" }), 3e4).then((r) => {
+        if (r && !r.error) {
+          showToast("success", `\u5DF2\u6E05\u7406 ${Number(r.removed ?? 0)} \u4E2A\u672A\u5F15\u7528\u5FEB\u7167\uFF08\u91CA\u653E ${formatBytes(Number(r.bytes ?? 0))}\uFF09`);
+        } else {
+          showToast("error", "\u6E05\u7406\u5931\u8D25\uFF1A" + serviceErrorText(String(r?.error ?? "\u672A\u77E5\u9519\u8BEF")));
+        }
+      }, (e) => {
+        showToast("error", "\u6E05\u7406\u5931\u8D25\uFF1A" + serviceErrorText(String(e?.message ?? e)));
+      }).finally(() => {
+        if (btn.isConnected) btn.disabled = false;
+        refreshSnapInfo();
+      });
+    } }, "\u6E05\u7406\u672A\u5F15\u7528\u5FEB\u7167")));
     wrap.appendChild(h("button", { class: "svc-btn", type: "button", style: "margin-top:14px", onClick: () => {
       uiZoom = 100;
       prefs.split = true;
       prefs.wrap = true;
       prefs.mdPreview = false;
+      showAllRounds = true;
+      snapshotsEnabled = false;
       saveSettingsPref("uiZoom", 100);
       saveSettingsPref("defaultDiffView", "side");
       saveSettingsPref("defaultWrap", true);
       saveSettingsPref("defaultMdPreview", false);
+      saveSettingsPref("showAllRounds", true);
+      saveSettingsPref("snapshotsEnabled", false);
       applyZoom();
       rebuild();
     } }, "\u6062\u590D\u9ED8\u8BA4"));
@@ -20073,25 +20865,30 @@ ${GUEST_UI_LOOK_CSS}`;
     const infoValStyle = "margin-top:0;flex:1;min-width:0;word-break:break-all;font-family:var(--svc-mono);color:inherit";
     const journalVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? panelInfoCache.journalDir || "\uFF08\u672A\u77E5\uFF09" : "\u6B63\u5728\u8BFB\u53D6\u2026");
     const prefsVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? panelInfoCache.prefsFile || "\uFF08\u672A\u77E5\uFF09" : "\u6B63\u5728\u8BFB\u53D6\u2026");
+    const snapDirVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? panelInfoCache.snapshotsDir || "\uFF08\u672A\u77E5\uFF09" : "\u6B63\u5728\u8BFB\u53D6\u2026");
     infoBlock.appendChild(infoRow("Journal \u76EE\u5F55", journalVal));
     infoBlock.appendChild(infoRow("\u504F\u597D\u6587\u4EF6", prefsVal));
-    infoBlock.appendChild(h("div", { class: "svc-set-hint" }, "journal \u7531 OpenCode \u63D2\u4EF6\u5728\u6BCF\u6B21 AI \u6587\u4EF6\u4FEE\u6539\u540E\u5199\u5165\uFF1B\u672C\u9762\u677F\u53EA\u901A\u8FC7\u6269\u5C55\u670D\u52A1\uFF08service\uFF09\u8BFB\u53D6\u8BB0\u5F55\u4E0E\u504F\u597D\uFF0C\u4E0D\u76F4\u63A5\u8BFB\u53D6\u78C1\u76D8\u6587\u4EF6\u3002"));
+    infoBlock.appendChild(infoRow("\u5FEB\u7167\u76EE\u5F55", snapDirVal));
+    infoBlock.appendChild(h("div", { class: "svc-set-hint" }, "journal \u7531 OpenCode \u63D2\u4EF6\u5728\u6BCF\u6B21 AI \u6587\u4EF6\u4FEE\u6539\u540E\u5199\u5165\uFF1B\u672C\u9762\u677F\u53EA\u901A\u8FC7\u6269\u5C55\u670D\u52A1\uFF08service\uFF09\u8BFB\u53D6\u8BB0\u5F55\u3001\u504F\u597D\u4E0E\u5FEB\u7167\u5185\u5BB9\uFF0C\u4E0D\u76F4\u63A5\u8BFB\u53D6\u78C1\u76D8\u6587\u4EF6\u3002"));
     if (!panelInfoCache) {
       void svc("/info", {}).then((r) => {
-        if (r && !r.error && (r.journalDir || r.prefsFile)) panelInfoCache = r;
+        if (r && !r.error && (r.journalDir || r.prefsFile)) panelInfoCache = { ...panelInfoCache || {}, ...r };
         if (!journalVal.isConnected) return;
         if (r && r.error) {
           journalVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + r.error;
           prefsVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + r.error;
+          snapDirVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + r.error;
         } else {
           journalVal.textContent = r?.journalDir || "\uFF08\u672A\u77E5\uFF09";
           prefsVal.textContent = r?.prefsFile || "\uFF08\u672A\u77E5\uFF09";
+          snapDirVal.textContent = r?.snapshotsDir || "\uFF08\u672A\u77E5\uFF09";
         }
       }, (e) => {
         if (!journalVal.isConnected) return;
         const msg = String(e?.message ?? e);
         journalVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + msg;
         prefsVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + msg;
+        snapDirVal.textContent = "\u8BFB\u53D6\u5931\u8D25\uFF1A" + msg;
       });
     }
   }

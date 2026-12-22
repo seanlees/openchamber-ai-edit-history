@@ -228,6 +228,18 @@
       .svc-popsel-item .svc-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .svc-popsel-stats { flex: none; color: var(--svc-mut); font-size: 11px; white-space: nowrap; }
       .svc-file-note { padding: 10px 12px; font-size: 11.5px; color: var(--svc-mut); }
+      /* 全部轮次时间线（按文件视图，开关一） */
+      .svc-roundlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 92px; overflow: auto; padding: 1px 0; }
+      .svc-roundchip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--svc-line-soft); background: transparent; color: var(--svc-mut); border-radius: 999px; padding: 2px 8px; font: inherit; font-size: 11px; font-family: var(--svc-mono); cursor: pointer; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; flex: none; }
+      .svc-roundchip:hover { color: inherit; background: var(--svc-bg-2); }
+      .svc-roundchip.svc-on { color: var(--svc-accent); border-color: color-mix(in srgb, var(--svc-accent) 45%, transparent); background: color-mix(in srgb, var(--svc-accent) 12%, transparent); font-weight: 600; }
+      .svc-roundchip:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
+      .svc-roundstats { color: var(--svc-mut); font-size: 10.5px; }
+      /* 版本对比（按文件视图，开关二） */
+      .svc-verpick { border: 1px solid var(--svc-line); background: var(--svc-bg-2); color: inherit; border-radius: 7px; padding: 3px 6px; font: inherit; font-size: 11.5px; font-family: var(--svc-mono); max-width: 190px; min-width: 0; }
+      .svc-verlabel { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+      .svc-verlabel .svc-note { padding: 0; }
+      .svc-versionfull { margin: 0; padding: 10px 12px; border: 1px solid var(--svc-line-soft); border-radius: 8px; background: var(--svc-bg-2); font-family: var(--svc-mono); font-size: 12px; line-height: 1.6; overflow: auto; white-space: pre-wrap; word-break: break-word; }
       .svc-ctx { padding: 3px 14px; font-size: 11.5px; color: var(--svc-mut); background: var(--svc-bg-2); border-top: 1px solid var(--svc-line-soft); border-bottom: 1px solid var(--svc-line-soft); user-select: none; }
       .svc-ctx:first-child { border-top: none; }
       .svc-ctx:last-child { border-bottom: none; }

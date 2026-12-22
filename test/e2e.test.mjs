@@ -3,7 +3,7 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,6 +21,7 @@ let base = "";
 let child = null;
 let stderr = "";
 let fileBefore = 0;
+let fire = null;
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
@@ -79,7 +80,7 @@ before(async () => {
   // 1) 模拟 OpenCode 插件宿主
   let handler = null;
   const sessions = {
-    "sess-main": { title: "主会话：重构", parentID: null },
+    "sess-main": { title: "主会话：重构", parentID: null, location: { directory: join(home, "proj") } },
     "sess-sub": { parentID: "sess-main", title: "实现改动", agent: "general" },
     "sess-grand": { parentID: "", metadata: { openchamber: { parentID: "sess-sub" } }, title: "孙代理", agent: "explore" },
   };
@@ -88,7 +89,7 @@ before(async () => {
     session: { get: async ({ sessionID }) => sessions[sessionID] ?? null },
   });
   assert.equal(typeof handler, "function");
-  const fire = async (event) => { await handler(event); await sleep(4); };
+  fire = async (event) => { await handler(event); await sleep(4); };
 
   await fire({
     status: "completed", sessionID: "sess-main", tool: "edit", id: "call-edit-1", messageID: "msg-turn-1",
@@ -228,4 +229,44 @@ test("端到端：UI 偏好 /info 与已删除旧路由", async () => {
   const noAuth = await fetch(`${base}/health`);
   assert.equal(noAuth.status, 401);
   assert.ok(fileBefore > 0);
+});
+
+test("端到端：开启快照偏好后插件保存版本快照，service 按 key 返回版本正文；关闭后不再采集", async () => {
+  const projDir = join(home, "proj");
+  mkdirSync(join(projDir, "src"), { recursive: true });
+  const v1 = "const a = 1;\nconst b = 3;\nconst c = 4;\nconst d = 5;\n";
+  writeFileSync(join(projDir, "src", "app.ts"), v1, "utf8");
+  // 面板设置页通过 /pref 写入开关；插件读取 ui-prefs.json
+  const setPref = await post("/pref", { key: "snapshotsEnabled", value: true });
+  assert.equal(setPref.json.ok, true);
+  await fire({
+    status: "completed", sessionID: "sess-main", tool: "edit", id: "call-edit-snap", messageID: "msg-turn-2",
+    input: { filePath: "src/app.ts" },
+    result: { metadata: { files: [{ file: "src/app.ts", patch: "@@ -4 +4,2 @@\n const c = 4;\n+const d = 5;" }] } },
+  });
+  const meta = await post("/session-edits", { sessionId: "sess-main", metaOnly: true });
+  const snapEdit = meta.json.edits.find((e) => e.key === "c:call-edit-snap");
+  assert.ok(snapEdit, "快照轮次应写入 journal");
+  assert.equal(snapEdit.snapshots.length, 1);
+  assert.equal(snapEdit.snapshots[0].path, "src/app.ts");
+  const snapRes = await post("/snapshots", { sessionId: "sess-main", keys: ["c:call-edit-snap"] });
+  assert.equal(snapRes.json.ok, true);
+  const item = snapRes.json.snapshots["c:call-edit-snap"][0];
+  assert.equal(item.missing, false);
+  assert.equal(item.content, v1);
+  // 关闭开关后，后续编辑不再写快照字段
+  await post("/pref", { key: "snapshotsEnabled", value: false });
+  writeFileSync(join(projDir, "src", "app.ts"), v1 + "const e = 6;\n", "utf8");
+  await fire({
+    status: "completed", sessionID: "sess-main", tool: "edit", id: "call-edit-nosnap", messageID: "msg-turn-3",
+    input: { filePath: "src/app.ts" },
+    result: { metadata: { files: [{ file: "src/app.ts", patch: "@@ -5 +5,2 @@\n const d = 5;\n+const e = 6;" }] } },
+  });
+  const meta2 = await post("/session-edits", { sessionId: "sess-main", metaOnly: true });
+  const noSnap = meta2.json.edits.find((e) => e.key === "c:call-edit-nosnap");
+  assert.ok(noSnap);
+  assert.equal("snapshots" in noSnap, false);
+  const info = await post("/info", {});
+  assert.equal(info.json.snapshotsEnabled, false);
+  assert.equal(info.json.snapshotsUsage.files, 1);
 });

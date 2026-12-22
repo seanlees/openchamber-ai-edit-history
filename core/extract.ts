@@ -77,11 +77,18 @@ export function extractDeletedPaths(command: string): string[] {
     if (!m) continue;
     const rest = seg.slice(m.index! + m[0].length);
     const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    // PowerShell 参数取值：-ErrorAction SilentlyContinue 这类参数值不是被删路径
+    const PS_VALUE_FLAGS = /^-(?:erroraction|ea|warningaction|wa|informationaction|infa|erroractionpreference|include|exclude|filter|credential|encoding|stream|errorvariable|ev|warningvariable|wv|outvariable|ov|outbuffer|ob|pipelinevariable|pv)$/i;
+    let skipNext = false;
     let t: RegExpExecArray | null;
     while ((t = tokenRe.exec(rest)) !== null) {
       const tok = t[1] ?? t[2] ?? t[3];
       if (!tok) continue;
-      if (tok.startsWith("-")) continue; // unix 旗标（-f -rf）
+      if (tok.startsWith("-")) { // unix / PowerShell 旗标（-f -rf -ErrorAction）
+        skipNext = PS_VALUE_FLAGS.test(tok);
+        continue;
+      }
+      if (skipNext) { skipNext = false; continue; }
       if (/^\/\w{1,2}$/i.test(tok)) continue; // windows 式旗标（/f /q）
       // 环境变量与通配符占位（rm -rf $TMPDIR/x、%TEMP%/x、rm *.tmp）不是可定位的真实路径，不入 journal
       if (/[$*?]/.test(tok) || /%[^%]+%/.test(tok)) continue;

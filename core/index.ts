@@ -4,4 +4,5 @@ export type * from "./types.js";
 export * from "./extract.js";
 export * from "./stats.js";
 export * from "./journal.js";
+export * from "./snapshots.js";
 export * from "./prefs.js";

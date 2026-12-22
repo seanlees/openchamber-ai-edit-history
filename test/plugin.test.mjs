@@ -1,7 +1,7 @@
 // test/plugin.test.mjs — 通过模拟 execute.after 事件验证构建后的 plugin/index.js。
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,6 +12,7 @@ const plugin = pluginMod.default;
 const core = await loadCore();
 
 let home = "";
+let projDir = "";
 let handlers = [];
 let sessions = {};
 let getCalls = [];
@@ -24,12 +25,15 @@ function readJournal(sessionId) {
 
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "ai-edit-history-plugin-test-"));
+  projDir = join(home, "proj");
+  mkdirSync(projDir, { recursive: true });
   process.env.AI_EDIT_HISTORY_HOME = home;
   core.clearJournalCaches();
   handlers = [];
   getCalls = [];
   sessions = {
     "sess-1": { title: "Main Session", parentID: null },
+    "sess-dir": { title: "Proj Session", parentID: null, location: { directory: projDir } },
     "sub-1": { parentID: "sess-1", title: "子代理任务", agent: "general" },
     "sub-2": { parentID: "", metadata: { openchamber: { parentID: "sub-1" } }, title: "孙代理" },
   };
@@ -375,6 +379,139 @@ test("写入永不抛异常到钩子：无效 home 时静默跳过", async () =>
     id: "call-fail",
     result: { metadata: { files: [{ file: "a.txt", patch: "P" }] } },
   }));
+});
+
+test("快照默认关闭：开启偏好前不写快照字段、不创建快照目录", async () => {
+  mkdirSync(join(projDir, "src"), { recursive: true });
+  writeFileSync(join(projDir, "src", "a.ts"), "const a = 1;\n", "utf8");
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "edit",
+    id: "call-off-1",
+    input: { filePath: "src/a.ts" },
+    result: { metadata: { files: [{ file: "src/a.ts", patch: "@@ -1 +1 @@\n-const a = 0;\n+const a = 1;" }] } },
+  });
+  const recs = readJournal("sess-dir");
+  assert.equal(recs.length, 1);
+  assert.equal("snapshots" in recs[0], false);
+  assert.equal(existsSync(join(home, "snapshots")), false);
+});
+
+test("快照开启：每轮修改后保存完整文本快照（按 session.location.directory 解析相对路径）", async () => {
+  mkdirSync(join(projDir, "src"), { recursive: true });
+  core.setPref("snapshotsEnabled", true);
+  const v1 = "const a = 1;\nconst b = 2;\n";
+  const v2 = v1 + "const c = 3;\n";
+  writeFileSync(join(projDir, "src", "a.ts"), v1, "utf8");
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "edit",
+    id: "call-snap-1",
+    messageID: "msg-snap-1",
+    input: { filePath: "src/a.ts" },
+    result: { metadata: { files: [{ file: "src/a.ts", patch: "@@ -1 +1,2 @@\n const a = 1;\n+const b = 2;" }] } },
+  });
+  const r1 = readJournal("sess-dir")[0];
+  assert.equal(Array.isArray(r1.snapshots), true);
+  assert.equal(r1.snapshots.length, 1);
+  const s1 = r1.snapshots[0];
+  assert.equal(s1.path, "src/a.ts");
+  assert.match(s1.hash, /^[a-f0-9]{64}$/);
+  assert.equal(s1.size, Buffer.byteLength(v1));
+  assert.ok(s1.gzSize > 0);
+  assert.equal((await core.readSnapshotBuffer(s1.hash)).toString("utf8"), v1);
+  // 第二轮修改后保存新版本
+  writeFileSync(join(projDir, "src", "a.ts"), v2, "utf8");
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "edit",
+    id: "call-snap-2",
+    messageID: "msg-snap-2",
+    input: { filePath: "src/a.ts" },
+    result: { metadata: { files: [{ file: "src/a.ts", patch: "@@ -2 +2,2 @@\n const b = 1;\n+const c = 3;" }] } },
+  });
+  const r2 = readJournal("sess-dir")[1];
+  assert.equal(r2.snapshots.length, 1);
+  assert.notEqual(r2.snapshots[0].hash, s1.hash);
+  assert.equal((await core.readSnapshotBuffer(r2.snapshots[0].hash)).toString("utf8"), v2);
+  // 元数据列表带 snapshots（面板版本入口依赖）
+  const metas = core.readSessionEdits("sess-dir", true).edits;
+  assert.equal(metas.find((m) => m.key === "c:call-snap-2").snapshots[0].hash, r2.snapshots[0].hash);
+});
+
+test("快照多文件/跳过规则：按各自路径采集；二进制/缺失/无会话目录不阻塞记录", async () => {
+  core.setPref("snapshotsEnabled", true);
+  mkdirSync(join(projDir, "src"), { recursive: true });
+  writeFileSync(join(projDir, "src", "one.ts"), "ONE\n", "utf8");
+  writeFileSync(join(projDir, "src", "two.bin"), Buffer.from([0x41, 0, 0x42]));
+  // 多文件补丁：两个文件各自修改后的内容
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "apply_patch",
+    id: "call-multi",
+    result: { metadata: { files: [
+      { file: "src/one.ts", patch: "@@ -1 +1 @@\n-1\n+ONE" },
+      { file: "src/two.bin", patch: "@@ -1 +1 @@\n-x\n+y" },
+    ] } },
+  });
+  const multi = readJournal("sess-dir").at(-1);
+  assert.equal(multi.snapshots.length, 1, "二进制文件被跳过，只采集文本文件");
+  assert.equal(multi.snapshots[0].path, "src/one.ts");
+  assert.equal((await core.readSnapshotBuffer(multi.snapshots[0].hash)).toString("utf8"), "ONE\n");
+  // 绝对路径不依赖会话目录
+  const abs = join(home, "abs.txt");
+  writeFileSync(abs, "ABS", "utf8");
+  await fire({
+    status: "completed",
+    sessionID: "sess-1",
+    tool: "edit",
+    id: "call-abs",
+    input: { filePath: abs },
+    result: { metadata: { files: [{ file: abs, patch: "@@ -1 +1 @@\n-a\n+ABS" }] } },
+  });
+  const absRec = readJournal("sess-1").at(-1);
+  assert.equal(absRec.snapshots.length, 1);
+  assert.equal(absRec.snapshots[0].path, abs);
+  // 无会话目录且相对路径：跳过快照但仍写记录
+  await fire({
+    status: "completed",
+    sessionID: "sess-1",
+    tool: "edit",
+    id: "call-nodir",
+    result: { metadata: { files: [{ file: "rel.ts", patch: "@@ -1 +1 @@\n-a\n+b" }] } },
+  });
+  const nodir = readJournal("sess-1").at(-1);
+  assert.equal(nodir.callId, "call-nodir");
+  assert.equal("snapshots" in nodir, false);
+  // 文件不存在：跳过快照但不影响记录
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "write",
+    id: "call-missing",
+    input: { filePath: "src/gone.ts", content: "x" },
+    result: { metadata: { files: [{ file: "src/gone.ts" }] } },
+  });
+  const missing = readJournal("sess-dir").at(-1);
+  assert.equal(missing.callId, "call-missing");
+  assert.equal("snapshots" in missing, false);
+  // 内容去重：相同内容两轮只占 1 个 blob
+  writeFileSync(join(projDir, "src", "three.ts"), "ONE\n", "utf8");
+  await fire({
+    status: "completed",
+    sessionID: "sess-dir",
+    tool: "edit",
+    id: "call-dedupe",
+    result: { metadata: { files: [{ file: "src/three.ts", patch: "@@ -1 +1 @@\n-0\n+ONE" }] } },
+  });
+  const dedupe = readJournal("sess-dir").at(-1);
+  assert.equal(dedupe.snapshots[0].hash, multi.snapshots[0].hash);
+  const usage = await core.snapshotUsage();
+  assert.equal(usage.files, 2, "ONE 与 ABS 两个去重后的 blob");
 });
 
 test("plugin/package.json 与产物形态", async () => {

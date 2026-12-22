@@ -1,5 +1,17 @@
 // core/types.ts — journal 记录、元数据与缓存结构类型。
 
+/** 单条记录关联的文件版本快照引用（仅快照开关开启且采集成功时存在） */
+export interface EditSnapshotRef {
+  /** 记录里原始文件路径（通常与 files 中某项一致，相对或绝对） */
+  path: string;
+  /** 快照内容 sha256（同时是 snapshots/<hash>.gz 的文件名） */
+  hash: string;
+  /** 原始文本字节数 */
+  size: number;
+  /** gzip 后字节数 */
+  gzSize: number;
+}
+
 /** 单条编辑记录（JSONL 每行一条；允许扩展字段，保持向后兼容） */
 export interface EditRecord {
   v?: number;
@@ -16,6 +28,8 @@ export interface EditRecord {
   content: string | null;
   deleted?: boolean;
   title?: string | null;
+  /** 可选：本次修改后各文件的完整文本快照引用（缺省=未开启快照/未采集） */
+  snapshots?: EditSnapshotRef[];
   [key: string]: unknown;
 }
 

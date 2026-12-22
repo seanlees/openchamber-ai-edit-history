@@ -7,6 +7,7 @@ import { applyHostReady } from "@openchamber/sdk/ui";
 // 成熟渲染组件替代手搓高亮/Markdown：hljs 按需注册语言控体积；md-it 关闭 raw HTML 防注入
 import hljs from "highlight.js/lib/core";
 import MarkdownIt from "markdown-it";
+import { structuredPatch } from "diff";
 import hljsTypescript from "highlight.js/lib/languages/typescript";
 import hljsJavascript from "highlight.js/lib/languages/javascript";
 import hljsJson from "highlight.js/lib/languages/json";
@@ -72,8 +73,18 @@ type AnyRecord = Record<string, any>;
 type Line = { t: string; s: string };
 type Hunk = { header: string; oldStart: number; oldCount: number; newStart: number; newCount: number; lines: Line[] };
 type File = { path: string; kind: "text" | "binary" | "props" | "raw" | "deleted"; hunks: Hunk[]; raw?: string[] };
+type SnapRef = { path: string; hash: string; size: number; gzSize: number };
+type SnapContent = { content: string | null; missing: boolean; error?: string };
+type VersionItem = { idx: number; entryKey: string; callId: string; ts: number; tool: string; ref: SnapRef; v: number };
 
 const host = connectHost();
+// 安全提示：某些作用域（如 buildSettingsInto(el)）用 host 作 DOM 容器参数名，避免误调用元素上的 toast
+function showToast(kind: "success" | "error" | "info", message: string) {
+  try {
+    const h = host as unknown as { toast?: (opts: { kind: string; message: string }) => unknown };
+    if (typeof h?.toast === "function") void h.toast({ kind, message });
+  } catch {}
+}
 const root = document.querySelector<HTMLElement>("#root")!;
 
 // ---------- tiny DOM builder ----------
@@ -269,6 +280,27 @@ function statsOf(files: File[]): { added: number; deleted: number } {
   let added = 0, deleted = 0;
   for (const f of files) { const s = countChanges(f); added += s.added; deleted += s.deleted; }
   return { added, deleted };
+}
+// 两个完整的版本内容 → 与现有 diff 渲染兼容的 File 结构（统一走 renderFileDiff）
+function makeTextFile(path: string, oldText: string, newText: string): File {
+  const p: any = structuredPatch(path, path, oldText, newText, "", "", { context: 3 });
+  const hunks: Hunk[] = [];
+  for (const hk of p.hunks || []) {
+    const lines: Line[] = [];
+    for (const raw of hk.lines || []) {
+      if (typeof raw !== "string" || raw.startsWith("\\")) continue;
+      const t0 = raw.length ? raw[0] : " ";
+      const t = t0 === "+" ? "+" : t0 === "-" ? "-" : " ";
+      lines.push({ t, s: raw.slice(1) });
+    }
+    hunks.push({
+      header: `@@ -${hk.oldStart},${hk.oldLines} +${hk.newStart},${hk.newLines} @@`,
+      oldStart: Number(hk.oldStart), oldCount: Number(hk.oldLines),
+      newStart: Number(hk.newStart), newCount: Number(hk.newLines),
+      lines,
+    });
+  }
+  return { path, kind: "text", hunks };
 }
 type Cell = { no: number; mark: string; text: string; kind: "del" | "add" | "ctx" };
 function pairHunk(hunk: Hunk): Array<{ l: Cell | null; r: Cell | null }> {
@@ -622,7 +654,7 @@ function makeSplitter(body: HTMLElement, mode?: () => "side" | "bottom"): HTMLEl
   return sp;
 }
 async function loadPrefs() {
-  for (const key of ["leftWidth", "editsLayout", "editsBottomH", "defaultDiffView", "defaultWrap", "defaultMdPreview", "uiZoom"] as const) {
+  for (const key of ["leftWidth", "editsLayout", "editsBottomH", "defaultDiffView", "defaultWrap", "defaultMdPreview", "uiZoom", "showAllRounds", "snapshotsEnabled"] as const) {
     try {
       const r = await svc<{ value?: unknown }>("/pref", { key });
       if (key === "leftWidth" && typeof r.value === "number" && r.value >= LEFT_MIN) leftWidth = r.value;
@@ -634,11 +666,14 @@ async function loadPrefs() {
       if (key === "defaultWrap" && typeof r.value === "boolean") prefs.wrap = r.value;
       if (key === "defaultMdPreview" && typeof r.value === "boolean") prefs.mdPreview = r.value;
       if (key === "uiZoom" && typeof r.value === "number" && r.value >= 80 && r.value <= 150) uiZoom = r.value;
+      if (key === "showAllRounds" && typeof r.value === "boolean") showAllRounds = r.value;
+      if (key === "snapshotsEnabled" && typeof r.value === "boolean") snapshotsEnabled = r.value;
     } catch {}
   }
   applyFonts();
   applyZoom();
   applyWidths();
+  if (mounted && activeView === "edits") { paintEditsLeft(); paintEditsRight(); }
 }
 function renderFileDiff(container: HTMLElement, file: File, opts: { split: boolean; wrap: boolean; bare?: boolean; onChip?: (path: string) => void; mdPreview?: boolean }) {
   const stats = countChanges(file);
@@ -906,6 +941,8 @@ let settingsWrap!: HTMLElement, settingsBody!: HTMLElement;
 let editsLeft!: HTMLElement, editsRight!: HTMLElement;
 let activeView: "edits" | "settings" = "edits";
 let prefs = { split: true, wrap: true, mdPreview: false };
+let showAllRounds = true;      // 开关一：按文件视图直接列出全部修改轮次（默认开；仅界面）
+let snapshotsEnabled = false;  // 开关二：是否采集完整文件版本快照（默认关；插件读 ui-prefs.json）
 
 // edits state
 let editsEntries: AnyRecord[] | null = null;
@@ -980,6 +1017,13 @@ const editBodyInflight = new Map<string, Promise<void>>();
 const EDIT_BODY_CACHE_MAX = 300;
 const EDIT_TURN_BODY_CAP = 500; // 单轮正文加载上限：防止极端大轮（如旧记录按 180s 聚类出数百条）撑爆内存或缓存抖动
 let editBodySeq = 0; // 右栏正文加载代号：切换选中/切会话/切模式递增，过期回调只落缓存不重绘
+// 按文件视图的二级页签与版本选择（仅内存态；切文件重置）
+let fileDetailTab: "diff" | "versions" = "diff";
+let versionSel: { fileKey: string; baseHash: string | null; targetHash: string | null; full: boolean } | null = null;
+// 版本快照正文缓存（按 hash，LRU 12 条；单条最大 512 KB）
+const snapshotContentCache = new Map<string, SnapContent>();
+const snapshotInflight = new Map<string, Promise<void>>();
+const SNAPSHOT_CACHE_MAX = 12;
 
 // 相对路径显示：按时间分组卡片展示相对工程目录的路径
 function relTo(p: string, base: string | null): string {
@@ -1652,10 +1696,112 @@ function editMatchesFilters(e: AnyRecord): boolean {
   }
   return true;
 }
-// 条目主文件（第一个文件）按工程目录解析出的分组键
-function editFileKey(e: AnyRecord): string {
-  const files = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
-  return files.length ? resolvePath(files[0], dir) : "(未解析到文件路径)";
+// 路径比较键：按当前工程目录解析相对路径，统一斜杠/小写（显示仍用原始 key）
+function normPathKey(p: string): string {
+  const raw = String(p ?? "");
+  if (!raw) return "";
+  const abs = resolvePath(raw, dir) || raw;
+  return abs.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+// 一条记录涉及的所有文件分组键（多文件补丁会出现在每个涉及文件的卡片下）
+function editFileKeys(e: AnyRecord): string[] {
+  const files = Array.isArray(e.files) ? e.files.map(String).filter(Boolean) : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const f of files) {
+    const key = resolvePath(f, dir) || f;
+    const lk = normPathKey(key);
+    if (seen.has(lk)) continue;
+    seen.add(lk);
+    out.push(key);
+  }
+  if (out.length === 0) out.push("(未解析到文件路径)");
+  return out;
+}
+function snapshotRefsOf(e: AnyRecord): SnapRef[] {
+  const arr = Array.isArray(e?.snapshots) ? e.snapshots : [];
+  const out: SnapRef[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as AnyRecord;
+    if (typeof r.hash !== "string" || !/^[a-f0-9]{64}$/.test(r.hash)) continue;
+    out.push({
+      path: String(r.path ?? ""),
+      hash: r.hash,
+      size: Number.isFinite(Number(r.size)) ? Number(r.size) : 0,
+      gzSize: Number.isFinite(Number(r.gzSize)) ? Number(r.gzSize) : 0,
+    });
+  }
+  return out;
+}
+function snapshotRefForFile(e: AnyRecord, fileKey: string): SnapRef | null {
+  const target = normPathKey(fileKey);
+  if (!target) return null;
+  for (const r of snapshotRefsOf(e)) {
+    if (normPathKey(r.path) === target) return r;
+  }
+  return null;
+}
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+function snapCacheKey(sid: string, hash: string): string { return `${sid}:${hash}`; }
+function putSnapshotContent(sid: string, hash: string, val: SnapContent): void {
+  const k = snapCacheKey(sid, hash);
+  snapshotContentCache.delete(k);
+  snapshotContentCache.set(k, val);
+  while (snapshotContentCache.size > SNAPSHOT_CACHE_MAX) {
+    const oldest = snapshotContentCache.keys().next().value;
+    if (oldest === undefined) break;
+    snapshotContentCache.delete(oldest);
+  }
+}
+function peekSnapshotContent(hash: string): SnapContent | undefined {
+  if (!sessionId) return { content: null, missing: true };
+  const k = snapCacheKey(sessionId, hash);
+  const hit = snapshotContentCache.get(k);
+  if (!hit) return undefined;
+  snapshotContentCache.delete(k);
+  snapshotContentCache.set(k, hit);
+  return hit;
+}
+function dropSnapshotContent(hash: string): void {
+  if (!sessionId) return;
+  snapshotContentCache.delete(snapCacheKey(sessionId, hash));
+}
+// 按记录 key 向 service 请求快照正文；完成后回调 onDone（由调用方判断当前视图是否仍有效）
+function requestSnapshotContent(entryKey: string, hash: string, onDone: () => void): void {
+  const sid = sessionId;
+  if (!sid || !entryKey || !hash) return;
+  const k = snapCacheKey(sid, hash);
+  if (snapshotContentCache.has(k)) { onDone(); return; }
+  let p = snapshotInflight.get(k);
+  if (!p) {
+    p = withTimeout(svc<AnyRecord>("/snapshots", { sessionId: sid, keys: [entryKey] }), 15000)
+      .then((r) => {
+        if (!r || r.error) {
+          putSnapshotContent(sid, hash, { content: null, missing: false, error: String(r?.error ?? "读取快照失败") });
+          return;
+        }
+        const arr = Array.isArray(r.snapshots?.[entryKey]) ? r.snapshots[entryKey] : [];
+        const item = arr.find((x: AnyRecord) => x && x.hash === hash);
+        if (!item || item.missing === true || typeof item.content !== "string") {
+          putSnapshotContent(sid, hash, { content: null, missing: true });
+        } else {
+          putSnapshotContent(sid, hash, { content: item.content, missing: false });
+        }
+      }, (e) => {
+        putSnapshotContent(sid, hash, { content: null, missing: false, error: String((e as Error)?.message ?? e) });
+      })
+      .finally(() => { snapshotInflight.delete(k); });
+    snapshotInflight.set(k, p);
+  }
+  void p.then(() => {
+    if (sessionId === sid && editsGroupBy === "file" && fileDetailTab === "versions" && activeView === "edits") onDone();
+  });
 }
 
 // ---------- 路径复制（AI 修改记录清单） ----------
@@ -1793,14 +1939,23 @@ function paintEditsBody() {
         h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))));
   };
   if (editsGroupBy === "file") {
-    // 按文件分组：一个文件一张卡片（跨轮次合并，显示轮数与累计统计），点击右侧按轮次回放
+    // 按文件分组：一个文件一张卡片（跨轮次合并，显示轮数与累计统计），点击右侧按轮次/版本回放。
+    // 多文件补丁按记录的全部 files 归组：A、B 同改时，两张文件卡片下都能看到这条记录。
     const order: string[] = [];
     const byFile = new Map<string, number[]>();
+    const orderByLower = new Map<string, string>();
     for (const i of shown) {
-      const k = editFileKey(edits[i]);
-      let arr = byFile.get(k);
-      if (!arr) { arr = []; byFile.set(k, arr); order.push(k); }
-      arr.push(i);
+      for (const rawKey of editFileKeys(edits[i])) {
+        const lk = normPathKey(rawKey);
+        let k = orderByLower.get(lk);
+        if (k === undefined) {
+          k = rawKey;
+          orderByLower.set(lk, k);
+          order.push(k);
+          byFile.set(k, []);
+        }
+        byFile.get(k)!.push(i);
+      }
     }
     for (const key of order) {
       const idxs = byFile.get(key)!;
@@ -1814,7 +1969,14 @@ function paintEditsBody() {
       const kind0 = editKind(first);
       const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
       const agents = Array.from(new Set(idxs.map((i) => childAgentName(edits[i])).filter((x) => !!x))) as string[];
-      body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} 起 · 共 ${idxs.length} 轮修改${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); trackViewStateChange(sessionId, true); } },
+      const selected = !!fileSelKey && normPathKey(fileSelKey) === normPathKey(key);
+      body.appendChild(h("button", { class: "svc-card" + (selected ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} 起 · 共 ${idxs.length} 轮修改${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => {
+        const changed = !fileSelKey || normPathKey(fileSelKey) !== normPathKey(key);
+        fileSelKey = key;
+        editsSelected = null;
+        if (changed) { fileDetailTab = "diff"; versionSel = null; }
+        paintEditsBody(); paintEditsFileRight(); trackViewStateChange(sessionId, true);
+      } },
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
           h("span", { class: "svc-card-path", title: key }, sp.name),
@@ -2090,10 +2252,151 @@ function paintEditsRight() {
 }
 
 // 按文件模式的右栏：选中文件的全部修改轮次逐段回放（最新一轮在最上，轮次序号按时间正序）
-// 按文件回放：轮次以选择器挑看（只渲染选中轮次的 diff）——大多时候只看某一轮，
+// 按文件回放：轮次以选择器/时间线挑看（只渲染选中轮次的 diff）——大多时候只看某一轮，
 // 全量渲染上百轮不可接受；默认选中最新一轮，选中项按 callId 锚定
 let fileRoundsFor: string | null = null;
 let fileRoundCallId: string | null = null;
+
+function pickFileForSelection(files: File[], key: string | null): File | undefined {
+  if (!files.length) return undefined;
+  if (!key) return files[0];
+  const target = normPathKey(key);
+  return files.find((f) => normPathKey(f.path) === target) || files[0];
+}
+
+// 按文件收集有快照的版本（按时间正序编号 v1..vN；无快照的轮次不编号）
+function versionsForFile(rounds: number[], fileKey: string): VersionItem[] {
+  const edits = editsEntries ?? [];
+  const out: VersionItem[] = [];
+  for (let p = rounds.length - 1; p >= 0; p--) {
+    const i = rounds[p];
+    const e = edits[i];
+    if (!e || e.deleted) continue;
+    const ref = snapshotRefForFile(e, fileKey);
+    if (!ref) continue;
+    const entryKey = entryKeyOf(e);
+    if (!entryKey) continue;
+    out.push({
+      idx: i, entryKey, callId: String(e.callId ?? ""), ts: Number(e.ts ?? 0),
+      tool: String(e.tool ?? "?"), ref, v: out.length + 1,
+    });
+  }
+  return out;
+}
+
+// 版本对比/全文页签内容（只有存在快照时才会被调用）
+function renderFileVersions(
+  content: HTMLElement,
+  fileKey: string,
+  rounds: number[],
+  versions: VersionItem[],
+  curEntry: AnyRecord,
+  repaint: () => void,
+): void {
+  clear(content);
+  if (versions.length === 0) {
+    const msg = snapshotsEnabled
+      ? "该文件无快照：修改可能发生在开启“保存完整文件版本快照”之前，或文件被跳过（二进制、超过 512 KB 或读取失败）。"
+      : "该文件无快照：当前未开启“保存完整文件版本快照”（可在设置中开启；开启后仅对之后经过插件的文本修改保存版本）。";
+    content.appendChild(h("div", { class: "svc-file-note" }, msg));
+    return;
+  }
+  const hashSet = new Set(versions.map((v) => v.ref.hash));
+  const curRef = snapshotRefForFile(curEntry, fileKey);
+  let vs = versionSel && versionSel.fileKey === fileKey ? versionSel : null;
+  if (!vs) {
+    const def = (curRef && versions.find((v) => v.ref.hash === curRef.hash)) || versions[versions.length - 1];
+    const ti = Math.max(0, versions.findIndex((v) => v.ref.hash === def.ref.hash));
+    vs = { fileKey, baseHash: versions[Math.max(0, ti - 1)].ref.hash, targetHash: def.ref.hash, full: false };
+    versionSel = vs;
+  } else {
+    if (!vs.baseHash || !hashSet.has(vs.baseHash)) vs.baseHash = versions[0].ref.hash;
+    if (!vs.targetHash || !hashSet.has(vs.targetHash)) vs.targetHash = versions[versions.length - 1].ref.hash;
+    versionSel = vs;
+  }
+  const baseV = versions.find((v) => v.ref.hash === vs!.baseHash) ?? versions[0];
+  const targetV = versions.find((v) => v.ref.hash === vs!.targetHash) ?? versions[versions.length - 1];
+
+  const bar = h("div", { class: "svc-toolbar" });
+  const buildVersionSelect = (current: string | null, onPick: (hash: string) => void) => {
+    const sel = h("select", { class: "svc-verpick", onChange: (ev: Event) => {
+      const val = (ev.target as HTMLSelectElement).value;
+      if (val) onPick(val);
+    } });
+    for (const v of versions) {
+      const opt = document.createElement("option");
+      opt.value = v.ref.hash;
+      opt.textContent = `v${v.v} · ${v.tool} · ${fullTime(v.ts).slice(11)}`;
+      if (v.ref.hash === current) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    return sel;
+  };
+  bar.appendChild(h("label", { class: "svc-verlabel" }, h("span", { class: "svc-note" }, "基准"), buildVersionSelect(vs.baseHash, (hash) => { versionSel = { ...vs!, baseHash: hash }; repaint(); })));
+  bar.appendChild(h("span", { class: "svc-note" }, "→"));
+  bar.appendChild(h("label", { class: "svc-verlabel" }, h("span", { class: "svc-note" }, "目标"), buildVersionSelect(vs.targetHash, (hash) => { versionSel = { ...vs!, targetHash: hash }; repaint(); })));
+  seg(bar, [
+    { label: "版本 diff", on: !vs.full, onClick: () => { versionSel = { ...vs!, full: false }; repaint(); } },
+    { label: "目标版本全文", on: vs.full, onClick: () => { versionSel = { ...vs!, full: true }; repaint(); } },
+  ]);
+  bar.appendChild(h("button", { class: "svc-btn svc-vercopy", type: "button", title: "复制目标版本完整内容", onClick: () => {
+    const st = peekSnapshotContent(targetV.ref.hash);
+    if (!st || typeof st.content !== "string") {
+      void host.toast({ kind: "error", message: "目标版本内容尚未加载或不可用" });
+      return;
+    }
+    void copyTextToClipboard(st.content).then((ok) => {
+      void host.toast({ kind: ok ? "success" : "error", message: ok ? `已复制 v${targetV.v} 完整内容` : "复制失败（剪贴板不可用）" });
+    });
+  } }, "复制此版本"));
+  content.appendChild(bar);
+
+  if (versions.length < rounds.length) {
+    content.appendChild(h("div", { class: "svc-file-note" }, `该文件共 ${rounds.length} 轮，其中 ${versions.length} 轮有完整快照；其余轮次无快照（功能开启前或采集被跳过）。`));
+  }
+
+  const needItems = new Map<string, VersionItem>();
+  for (const it of [baseV, targetV]) needItems.set(it.ref.hash, it);
+  let loading = false;
+  for (const it of needItems.values()) {
+    if (!peekSnapshotContent(it.ref.hash)) {
+      loading = true;
+      requestSnapshotContent(it.entryKey, it.ref.hash, repaint);
+    }
+  }
+  if (loading) {
+    content.appendChild(h("div", { class: "svc-empty" }, "正在读取版本内容…"));
+    return;
+  }
+  const baseState = peekSnapshotContent(baseV.ref.hash);
+  const targetState = peekSnapshotContent(targetV.ref.hash);
+  const errMsg = baseState?.error || targetState?.error;
+  if (errMsg) {
+    content.appendChild(h("div", { class: "svc-error", style: "margin:0" }, "读取版本快照失败：" + serviceErrorText(String(errMsg))));
+    content.appendChild(h("div", { class: "svc-row", style: "margin-top:6px" }, h("button", { class: "svc-btn", type: "button", onClick: () => {
+      for (const it of needItems.values()) dropSnapshotContent(it.ref.hash);
+      repaint();
+    } }, "重试")));
+    return;
+  }
+  if (!baseState || !targetState || baseState.missing || targetState.missing || typeof baseState.content !== "string" || typeof targetState.content !== "string") {
+    content.appendChild(h("div", { class: "svc-file-note" }, "所选版本的快照已缺失或被清除，无法对比；可切换到仍有快照的版本。"));
+    return;
+  }
+  if (vs.full) {
+    content.appendChild(h("div", { class: "svc-file-note" }, `v${targetV.v}（${fullTime(targetV.ts)} · ${targetV.tool}）完整内容 · ${formatBytes(targetV.ref.size)}`));
+    content.appendChild(h("pre", { class: "svc-versionfull" }, targetState.content));
+    return;
+  }
+  content.appendChild(h("div", { class: "svc-file-note" }, `版本对比：v${baseV.v}（基准） → v${targetV.v}（目标）`));
+  if (baseV.ref.hash === targetV.ref.hash) {
+    content.appendChild(h("div", { class: "svc-file-note" }, "两个版本内容相同。"));
+    return;
+  }
+  const file = makeTextFile(fileKey, baseState.content, targetState.content);
+  renderFileDiff(content, file, { split: prefs.split, wrap: prefs.wrap, bare: true, mdPreview: false });
+}
+
 function paintEditsFileRight() {
   detailNav = null;
   if (editsGroupBy !== "file") return; // 过期回调守卫：已切到其他分组时不覆写右栏
@@ -2106,28 +2409,37 @@ function paintEditsFileRight() {
   }
   const edits = editsEntries ?? [];
   const rounds: number[] = [];
-  edits.forEach((e, i) => { if (editMatchesFilters(e) && editFileKey(e) === fileSelKey) rounds.push(i); });
+  const targetKey = normPathKey(fileSelKey);
+  edits.forEach((e, i) => {
+    if (editMatchesFilters(e) && editFileKeys(e).some((k) => normPathKey(k) === targetKey)) rounds.push(i);
+  });
   if (rounds.length === 0) {
     body.appendChild(h("div", { class: "svc-empty" }, "没有匹配的修改轮次（当前过滤条件下该文件无记录）"));
     return;
   }
   const sp = splitPath(fileSelKey);
-  // 切换文件时重置轮次选择（默认选中最新一轮）；选中轮次按 callId 锚定——
+  // 切换文件时重置轮次/版本选择（默认选中最新一轮）；选中轮次按 callId 锚定——
   // 轮询插入新轮次时下标会漂移，用位置下标会让右栏静默跳到别的轮次
-  if (fileRoundsFor !== fileSelKey) { fileRoundsFor = fileSelKey; fileRoundCallId = null; }
+  if (!fileRoundsFor || normPathKey(fileRoundsFor) !== targetKey) {
+    fileRoundsFor = fileSelKey;
+    fileRoundCallId = null;
+    fileDetailTab = "diff";
+    versionSel = null;
+  }
+  const versions = versionsForFile(rounds, fileSelKey);
   let added = 0, deleted = 0;
   const roundStats = rounds.map((i) => {
     const s = entryStats(edits[i], i);
     added += s.added; deleted += s.deleted;
     return s;
   });
-  // 头部（与 paintDetail 同构）：行1 文件名+轮数+累计统计 / 行2 工具栏（轮次选择器+视图控件+换行/预览）/ 行3 路径
+  // 头部（与 paintDetail 同构）：行1 文件名+轮数+累计统计 / 行2 工具栏 / 行3 路径
   const line1 = h("div", { class: "svc-row", style: "min-width:0" });
   line1.appendChild(h("span", { class: "svc-head-path", title: fileSelKey }, `${sp.name} · ${rounds.length} 轮 · ${fullTime(Number(edits[rounds[0]].ts))}`));
   if (added || deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + added), h("span", { class: "svc-stat-del" }, "−" + deleted)));
   head.appendChild(line1);
   const total = rounds.length;
-  // 轮次选择器：只渲染选中轮次的 diff——大多时候只看某一轮，全量渲染上百轮不可接受
+  // 轮次选择：只渲染选中轮次的 diff——大多时候只看某一轮，全量渲染上百轮不可接受
   let selPos = fileRoundCallId ? rounds.findIndex((i) => String(edits[i].callId ?? "") === fileRoundCallId) : 0;
   if (selPos < 0) selPos = 0; // 锚定的轮次已不在清单（轮转/筛选）→ 回到最新一轮
   const curIdx = rounds[selPos];
@@ -2137,20 +2449,65 @@ function paintEditsFileRight() {
     return { value: p, label: `第 ${total - p} 轮 · ${ee.tool}${childSuffix(ee)} · ${fullTime(Number(ee.ts))}`, stats: (s2.added || s2.deleted) ? `+${s2.added} −${s2.deleted}` : "" };
   });
   const curLabel = labels[selPos] ?? { value: selPos, label: "", stats: "" };
-  const pickRound = (pos: number) => { fileRoundCallId = String(edits[rounds[pos]].callId ?? ""); paintEditsFileRight(); trackViewStateChange(sessionId); };
+  const pickRound = (pos: number) => {
+    const ee = edits[rounds[pos]];
+    fileRoundCallId = String(ee.callId ?? "");
+    if (fileDetailTab === "versions" && fileSelKey) {
+      const ref = snapshotRefForFile(ee, fileSelKey);
+      if (ref) {
+        const ti = versions.findIndex((v) => v.ref.hash === ref.hash);
+        if (ti >= 0) {
+          versionSel = {
+            fileKey: fileSelKey,
+            baseHash: versions[Math.max(0, ti - 1)].ref.hash,
+            targetHash: ref.hash,
+            full: versionSel?.full ?? false,
+          };
+        }
+      }
+    }
+    paintEditsFileRight();
+    trackViewStateChange(sessionId);
+  };
   const bar = h("div", { class: "svc-toolbar" });
-  bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
+  // 版本页签始终可见：旧记录/未开启快照时进入后明确提示“无快照”与开启方式
   seg(bar, [
-    { label: "并排", on: prefs.split, onClick: () => { prefs.split = true; paintEditsFileRight(); } },
-    { label: "统一", on: !prefs.split, onClick: () => { prefs.split = false; paintEditsFileRight(); } },
+    { label: "本步 diff", on: fileDetailTab === "diff", onClick: () => { fileDetailTab = "diff"; paintEditsFileRight(); } },
+    { label: "版本", on: fileDetailTab === "versions", onClick: () => { fileDetailTab = "versions"; paintEditsFileRight(); } },
   ]);
-  const isMdFile = /\.(md|markdown)$/i.test(fileSelKey);
-  const inMdPreview = prefs.mdPreview && isMdFile;
-  bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown 渲染预览下自动换行" : undefined, "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => { const sc = editsRight.querySelector(".svc-detail") as HTMLElement | null; if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop; prefs.wrap = !prefs.wrap; paintEditsFileRight(); } }, "换行"));
-  if (isMdFile) {
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 以渲染预览显示（按变更片段展示，并叠加红绿块级 diff 高亮）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; paintEditsFileRight(); } }, "预览"));
+  if (fileDetailTab === "diff" || versions.length > 0) {
+    if (!showAllRounds) bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
+    seg(bar, [
+      { label: "并排", on: prefs.split, onClick: () => { prefs.split = true; paintEditsFileRight(); } },
+      { label: "统一", on: !prefs.split, onClick: () => { prefs.split = false; paintEditsFileRight(); } },
+    ]);
+    const isMdFile = /\.(md|markdown)$/i.test(fileSelKey);
+    const inMdPreview = fileDetailTab === "diff" && prefs.mdPreview && isMdFile;
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown 渲染预览下自动换行" : undefined, "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => { const sc = editsRight.querySelector(".svc-detail") as HTMLElement | null; if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop; prefs.wrap = !prefs.wrap; paintEditsFileRight(); } }, "换行"));
+    if (isMdFile && fileDetailTab === "diff") {
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 以渲染预览显示（按变更片段展示，并叠加红绿块级 diff 高亮）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; paintEditsFileRight(); } }, "预览"));
+    }
   }
   head.appendChild(bar);
+  // 开关一开启：全部轮次直接列成时间线（旧→新），点哪个看哪个；关闭时保留原单轮下拉选择器
+  if (showAllRounds) {
+    const list = h("div", { class: "svc-roundlist", role: "group", title: "全部修改轮次（点击切换）" });
+    for (let p = total - 1; p >= 0; p--) {
+      const ee = edits[rounds[p]];
+      const st = roundStats[p];
+      const statsText = (st.added || st.deleted) ? ` +${st.added} −${st.deleted}` : "";
+      list.appendChild(h("button", {
+        class: "svc-roundchip" + (p === selPos ? " svc-on" : ""),
+        type: "button",
+        "data-round-callid": String(ee.callId ?? ""),
+        "data-round-index": String(p),
+        "aria-pressed": p === selPos ? "true" : "false",
+        title: `${fullTime(Number(ee.ts))}${statsText}`,
+        onClick: () => pickRound(p),
+      }, `第 ${total - p} 轮 · ${ee.tool || "?"} · ${smartWhenSec(Number(ee.ts))}`, statsText ? h("span", { class: "svc-roundstats" }, statsText) : null));
+    }
+    head.appendChild(list);
+  }
   head.appendChild(h("div", { class: "svc-head-sub", title: fileSelKey }, fileSelKey));
   // 内容区：唯一滚动容器（不套不可滚的外壳，保证 ".svc-detail" 查找命中的是真正在滚的元素）
   const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
@@ -2166,6 +2523,12 @@ function paintEditsFileRight() {
     const curKey = entryKeyOf(curEntry);
     const liveIdx = curKey ? (editsEntries ?? []).findIndex((x) => entryKeyOf(x) === curKey) : curIdx;
     if (liveIdx < 0 || !editsEntries?.[liveIdx]) { content.appendChild(h("div", { class: "svc-file-note" }, "该轮记录已更新，请重新选择。")); return; }
+    const liveEntry = editsEntries![liveIdx];
+    if (fileDetailTab === "versions") {
+      const liveVersions = versionsForFile(rounds, fileSelKey!);
+      renderFileVersions(content, fileSelKey!, rounds, liveVersions, liveEntry, () => paintEditsFileRight());
+      return;
+    }
     const err = firstBodyError([liveIdx]);
     const need = missingBodyKeys([liveIdx]);
     if (err || need.length > 0) {
@@ -2173,9 +2536,10 @@ function paintEditsFileRight() {
       if (!err && need.length > 0) loadEditBodies(need, seq, paintRoundBody);
       return;
     }
-    const f = filesOfEdit(liveIdx)[0];
+    const parsedFiles = filesOfEdit(liveIdx);
+    const f = pickFileForSelection(parsedFiles, fileSelKey);
     if (!f) {
-      if (curEntry.deleted) {
+      if (liveEntry.deleted) {
         content.appendChild(h("div", { class: "svc-empty" },
           h("div", { class: "svc-empty-box" },
             emptyIcon(),
@@ -2225,7 +2589,14 @@ function toggleSettings() {
 }
 // —— 设置页（缩放/默认偏好/记录位置；全部 /pref 持久化，改动即时生效） ——
 function saveSettingsPref(key: string, value: unknown) { void svc("/pref", { key, value }).catch(() => {}); }
-type PanelInfo = { journalDir?: string; prefsFile?: string; error?: string };
+type PanelInfo = {
+  journalDir?: string;
+  prefsFile?: string;
+  snapshotsDir?: string;
+  snapshotsEnabled?: boolean;
+  snapshotsUsage?: { files: number; bytes: number };
+  error?: string;
+};
 let panelInfoCache: PanelInfo | null = null;
 function buildSettingsInto(host: HTMLElement) {
   clear(host);
@@ -2274,12 +2645,62 @@ function buildSettingsInto(host: HTMLElement) {
     { label: "详情在下", on: editsLayout === "bottom", onClick: () => { editsLayout = "bottom"; saveEditsLayoutPref(); applyWidths(); rebuild(); } },
   ]);
 
+  // —— 多轮修改展示（开关一：仅界面偏好，不改变 journal） ——
+  const roundsBlock = block("多轮修改展示");
+  segRow(roundsBlock, [
+    { label: "全部轮次", on: showAllRounds, onClick: () => { showAllRounds = true; saveSettingsPref("showAllRounds", true); rebuild(); } },
+    { label: "单轮下拉", on: !showAllRounds, onClick: () => { showAllRounds = false; saveSettingsPref("showAllRounds", false); rebuild(); } },
+  ]);
+  roundsBlock.appendChild(h("div", { class: "svc-set-hint" }, "开启后，按文件视图右侧会直接列出该文件的全部修改轮次时间线（点击切换，仍只渲染选中轮次的 diff）；关闭后保留单轮下拉选择器。仅影响界面显示。"));
+
+  // —— 完整版本快照（开关二：决定插件是否采集新快照，默认关闭） ——
+  // 用“开启 / 关闭”两段式选择（当前项高亮），避免单行“开启：否”看起来像只读文字
+  const snapBlock = block("完整文件版本快照");
+  segRow(snapBlock, [
+    { label: "开启", on: snapshotsEnabled, onClick: () => { if (!snapshotsEnabled) { snapshotsEnabled = true; saveSettingsPref("snapshotsEnabled", true); rebuild(); } } },
+    { label: "关闭", on: !snapshotsEnabled, onClick: () => { if (snapshotsEnabled) { snapshotsEnabled = false; saveSettingsPref("snapshotsEnabled", false); rebuild(); } } },
+  ]);
+  snapBlock.appendChild(h("div", { class: "svc-set-hint" }, "开启后，插件只对之后经过它的文本文件编辑保存每轮修改后的完整内容快照（单文件上限 512 KB、总量配额 200 MB、跳过二进制、按内容去重 gzip 存储），供按文件视图的“版本对比”查看、对比和复制。不会自动写回磁盘或回滚；旧记录与关闭期间的修改没有快照。"));
+  const snapInfo = h("div", { class: "svc-set-hint" }, panelInfoCache?.snapshotsUsage
+    ? `快照目录：${panelInfoCache.snapshotsDir || "（未知）"} · 已用 ${formatBytes(Number(panelInfoCache.snapshotsUsage.bytes ?? 0))} / 200 MB（${Number(panelInfoCache.snapshotsUsage.files ?? 0)} 个去重版本）`
+    : "正在读取快照占用…");
+  snapBlock.appendChild(snapInfo);
+  const refreshSnapInfo = () => {
+    void svc<PanelInfo>("/info", {}).then((r) => {
+      if (r && !r.error) panelInfoCache = { ...(panelInfoCache || {}), ...r };
+      if (!snapInfo.isConnected) return;
+      if (r && r.error) { snapInfo.textContent = "快照占用读取失败：" + serviceErrorText(r.error); return; }
+      const u = r?.snapshotsUsage;
+      snapInfo.textContent = `快照目录：${r?.snapshotsDir || "（未知）"} · 已用 ${formatBytes(Number(u?.bytes ?? 0))} / 200 MB（${Number(u?.files ?? 0)} 个去重版本）`;
+    }, (e) => {
+      if (!snapInfo.isConnected) return;
+      snapInfo.textContent = "快照占用读取失败：" + serviceErrorText(String((e as Error)?.message ?? e));
+    });
+  };
+  refreshSnapInfo();
+  snapBlock.appendChild(h("div", { class: "svc-set-row", style: "margin-top:6px" }, h("button", { class: "svc-btn", type: "button", title: "删除未被任何现存 journal 记录引用的快照文件；仍被记录引用的版本会保留", onClick: (ev: Event) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    void withTimeout(svc<AnyRecord>("/snapshots/clear", { mode: "gc" }), 30000).then((r) => {
+      if (r && !r.error) {
+        showToast("success", `已清理 ${Number(r.removed ?? 0)} 个未引用快照（释放 ${formatBytes(Number(r.bytes ?? 0))}）`);
+      } else {
+        showToast("error", "清理失败：" + serviceErrorText(String(r?.error ?? "未知错误")));
+      }
+    }, (e) => {
+      showToast("error", "清理失败：" + serviceErrorText(String((e as Error)?.message ?? e)));
+    }).finally(() => { if (btn.isConnected) btn.disabled = false; refreshSnapInfo(); });
+  } }, "清理未引用快照")));
+
   // —— 恢复默认 ——
   wrap.appendChild(h("button", { class: "svc-btn", type: "button", style: "margin-top:14px", onClick: () => {
     uiZoom = 100;
     prefs.split = true; prefs.wrap = true; prefs.mdPreview = false;
+    showAllRounds = true; snapshotsEnabled = false;
     saveSettingsPref("uiZoom", 100); saveSettingsPref("defaultDiffView", "side");
     saveSettingsPref("defaultWrap", true); saveSettingsPref("defaultMdPreview", false);
+    saveSettingsPref("showAllRounds", true); saveSettingsPref("snapshotsEnabled", false);
     applyZoom(); rebuild();
   } }, "恢复默认"));
 
@@ -2290,25 +2711,30 @@ function buildSettingsInto(host: HTMLElement) {
   const infoValStyle = "margin-top:0;flex:1;min-width:0;word-break:break-all;font-family:var(--svc-mono);color:inherit";
   const journalVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? (panelInfoCache.journalDir || "（未知）") : "正在读取…");
   const prefsVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? (panelInfoCache.prefsFile || "（未知）") : "正在读取…");
+  const snapDirVal = h("span", { class: "svc-set-hint", style: infoValStyle }, panelInfoCache ? (panelInfoCache.snapshotsDir || "（未知）") : "正在读取…");
   infoBlock.appendChild(infoRow("Journal 目录", journalVal));
   infoBlock.appendChild(infoRow("偏好文件", prefsVal));
-  infoBlock.appendChild(h("div", { class: "svc-set-hint" }, "journal 由 OpenCode 插件在每次 AI 文件修改后写入；本面板只通过扩展服务（service）读取记录与偏好，不直接读取磁盘文件。"));
+  infoBlock.appendChild(infoRow("快照目录", snapDirVal));
+  infoBlock.appendChild(h("div", { class: "svc-set-hint" }, "journal 由 OpenCode 插件在每次 AI 文件修改后写入；本面板只通过扩展服务（service）读取记录、偏好与快照内容，不直接读取磁盘文件。"));
   if (!panelInfoCache) {
     void svc<PanelInfo>("/info", {}).then((r) => {
-      if (r && !r.error && (r.journalDir || r.prefsFile)) panelInfoCache = r;
+      if (r && !r.error && (r.journalDir || r.prefsFile)) panelInfoCache = { ...(panelInfoCache || {}), ...r };
       if (!journalVal.isConnected) return;
       if (r && r.error) {
         journalVal.textContent = "读取失败：" + r.error;
         prefsVal.textContent = "读取失败：" + r.error;
+        snapDirVal.textContent = "读取失败：" + r.error;
       } else {
         journalVal.textContent = r?.journalDir || "（未知）";
         prefsVal.textContent = r?.prefsFile || "（未知）";
+        snapDirVal.textContent = r?.snapshotsDir || "（未知）";
       }
     }, (e) => {
       if (!journalVal.isConnected) return;
       const msg = String((e as Error)?.message ?? e);
       journalVal.textContent = "读取失败：" + msg;
       prefsVal.textContent = "读取失败：" + msg;
+      snapDirVal.textContent = "读取失败：" + msg;
     });
   }
 }

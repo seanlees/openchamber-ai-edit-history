@@ -3,7 +3,7 @@ import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
-  statSync, writeFileSync,
+  statSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,9 +45,11 @@ test("paths: 环境变量每次调用时解析，安全文件名替换非法字�
   process.env.AI_EDIT_HISTORY_HOME = join(home, "A");
   assert.equal(core.journalDir(), join(home, "A", "edits"));
   assert.equal(core.prefsFile(), join(home, "A", "ui-prefs.json"));
+  assert.equal(core.snapshotsDir(), join(home, "A", "snapshots"));
   process.env.AI_EDIT_HISTORY_HOME = join(home, "B");
   assert.equal(core.journalDir(), join(home, "B", "edits"));
   assert.equal(core.prefsFile(), join(home, "B", "ui-prefs.json"));
+  assert.equal(core.snapshotsDir(), join(home, "B", "snapshots"));
   assert.equal(core.safeSessionId("ses/1:a b"), "ses_1_a_b");
   assert.equal(core.safeSessionId("ok.id-_9"), "ok.id-_9");
 });
@@ -434,6 +436,12 @@ test("提取：extractDeletedPaths 覆盖旗标/引号/多段/重定向/大小�
   assert.deepEqual(d("rm a.txt || rm b.txt"), ["a.txt", "b.txt"]);
   assert.equal(d("rm " + Array.from({ length: 20 }, (_, i) => `f${i}.txt`).join(" ")).length, 12);
   assert.deepEqual(d(""), []);
+  // PowerShell 参数取值（-ErrorAction SilentlyContinue 等）不是被删路径
+  assert.deepEqual(d("Remove-Item -Recurse -Force -ErrorAction SilentlyContinue C:\\tmp\\x.ps1"), ["C:\\tmp\\x.ps1"]);
+  assert.deepEqual(d("Remove-Item -ErrorAction SilentlyContinue"), []);
+  assert.deepEqual(d("Remove-Item -Path old.log -ErrorAction Ignore; Remove-Item -ea Stop b.tmp"), ["old.log", "b.tmp"]);
+  assert.deepEqual(d("Remove-Item -ErrorAction:SilentlyContinue -Force c.txt"), ["c.txt"]);
+  assert.deepEqual(d("Remove-Item -ErrorAction SilentlyContinue -Filter *.tmp d.txt"), ["d.txt"]);
 });
 
 test("提取：extractFromEvent 检查三处 metadata 并截断超长 diff", () => {
@@ -486,24 +494,125 @@ test("提取：inputPaths / pickParent / isEditTool", () => {
   assert.equal(core.isEditTool(null), false);
 });
 
-test("prefs: 读写删与损坏文件兜底", () => {
+test("prefs: 读写删与损坏文件兜底", async () => {
   assert.equal(core.getPref("missing"), null);
   assert.equal(core.setPref("a.b", 12), 12);
   assert.equal(core.setPref("s", "中文"), "中文");
   assert.equal(core.setPref("flag", false), false);
   assert.equal(core.getPref("a.b"), 12);
   assert.equal(core.getPref("flag"), false);
+  assert.equal(await core.getPrefAsync("a.b"), 12);
+  assert.equal(await core.getPrefAsync("flag"), false);
+  assert.equal(await core.getPrefAsync("missing"), null);
   const saved = JSON.parse(readFileSync(join(home, "ui-prefs.json"), "utf8"));
   assert.deepEqual(saved, { "a.b": 12, s: "中文", flag: false });
   core.setPref("a.b", null);
   assert.equal(core.getPref("a.b"), null);
   writeFileSync(join(home, "ui-prefs.json"), "{broken", "utf8");
   assert.deepEqual(core.loadPrefs(), {});
+  assert.equal(await core.getPrefAsync("x"), null, "损坏文件按缺失处理");
   assert.equal(core.setPref("x", 1), 1);
   assert.equal(core.getPref("x"), 1);
   // 原子写（临时文件 + rename）：落盘后不残留 .tmp，重复写入正常覆盖
   assert.deepEqual(readdirSync(home).filter((n) => n.endsWith(".tmp")), []);
   core.setPref("x", 2);
   assert.equal(core.getPref("x"), 2);
+  assert.equal(await core.getPrefAsync("x"), 2);
   assert.deepEqual(readdirSync(home).filter((n) => n.endsWith(".tmp")), []);
+});
+
+test("snapshots: 采集/去重/读取/校验/上限与 findEditSnapshotRefs", async () => {
+  const src = join(home, "src");
+  mkdirSync(src, { recursive: true });
+  const f1 = join(src, "a.txt");
+  const text = "hello\n世界\n";
+  writeFileSync(f1, text, "utf8");
+  const f2 = join(src, "b.txt");
+  writeFileSync(f2, text, "utf8");
+  const r1 = await core.captureFileSnapshot(f1);
+  assert.equal(r1.ok, true);
+  assert.match(r1.ref.hash, /^[a-f0-9]{64}$/);
+  assert.equal(r1.ref.size, Buffer.byteLength(text));
+  assert.ok(r1.ref.gzSize > 0);
+  assert.equal(existsSync(join(home, "snapshots", `${r1.ref.hash}.gz`)), true);
+  // 相同内容只保留一个 blob（内容寻址去重）
+  const r2 = await core.captureFileSnapshot(f2);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.ref.hash, r1.ref.hash);
+  let usage = await core.snapshotUsage();
+  assert.equal(usage.files, 1);
+  assert.equal(usage.bytes, r1.ref.gzSize);
+  const buf = await core.readSnapshotBuffer(r1.ref.hash);
+  assert.equal(buf.toString("utf8"), text);
+  // hash 白名单 / 缺失 blob
+  assert.equal(await core.readSnapshotBuffer("../x"), null);
+  assert.equal(await core.readSnapshotBuffer("A".repeat(64)), null);
+  assert.equal(await core.readSnapshotBuffer("0".repeat(64)), null);
+  // 二进制 / 超限 / 不存在 / 非普通文件
+  const bin = join(src, "bin.dat");
+  writeFileSync(bin, Buffer.from([0x41, 0x00, 0x42]));
+  assert.deepEqual(await core.captureFileSnapshot(bin), { ok: false, reason: "binary" });
+  const big = join(src, "big.txt");
+  writeFileSync(big, "x".repeat(200), "utf8");
+  assert.deepEqual(await core.captureFileSnapshot(big, { maxBytes: 100 }), { ok: false, reason: "too-large" });
+  assert.deepEqual(await core.captureFileSnapshot(join(src, "nope.txt")), { ok: false, reason: "not-found" });
+  assert.deepEqual(await core.captureFileSnapshot(src), { ok: false, reason: "not-file" });
+  // 总量配额
+  const f3 = join(src, "c.txt");
+  writeFileSync(f3, "quota\n", "utf8");
+  assert.deepEqual(await core.captureFileSnapshot(f3, { maxTotalBytes: 1 }), { ok: false, reason: "quota" });
+  // journal 记录快照引用 + 家族内按 key 查找（不读 blob）
+  core.appendRecord(rec({
+    sessionId: "snap-s", callId: "c-snap", files: ["src/a.txt", "src/b.txt"],
+    snapshots: [
+      { path: "src/a.txt", ...r1.ref },
+      { path: "src/b.txt", hash: "not-a-hash", size: 1, gzSize: 1 },
+    ],
+  }));
+  const refs = core.findEditSnapshotRefs("snap-s", ["c:c-snap", "c:missing"]);
+  assert.equal(refs["c:c-snap"].length, 1);
+  assert.equal(refs["c:c-snap"][0].hash, r1.ref.hash);
+  assert.equal(refs["c:c-snap"][0].size, r1.ref.size);
+  assert.deepEqual(refs["c:missing"], []);
+  // metaOnly 元数据保留 snapshots 字段（面板列表据此显示版本入口）
+  const meta = core.readSessionEdits("snap-s", true).edits[0];
+  assert.equal(Array.isArray(meta.snapshots), true);
+  assert.equal(meta.snapshots[0].hash, r1.ref.hash);
+  assert.equal("diff" in meta, false);
+});
+
+test("snapshots: GC 清理未引用旧 blob（保护期跳过新文件）与 clearSnapshots", async () => {
+  const src = join(home, "src");
+  mkdirSync(src, { recursive: true });
+  const f = join(src, "old.txt");
+  writeFileSync(f, "old content", "utf8");
+  const r = await core.captureFileSnapshot(f);
+  assert.equal(r.ok, true);
+  const blob = join(core.snapshotsDir(), `${r.ref.hash}.gz`);
+  // 新写入 blob 在保护期内不被 GC（避免清掉刚写入、尚未追加到 journal 的快照）
+  const g1 = await core.gcSnapshots();
+  assert.equal(g1.removed, 0);
+  assert.equal(existsSync(blob), true);
+  // 回拨 mtime 超过保护期后被清理
+  const old = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(blob, old, old);
+  const g2 = await core.gcSnapshots();
+  assert.equal(g2.removed, 1);
+  assert.equal(g2.bytes, r.ref.gzSize);
+  assert.equal(existsSync(blob), false);
+  // 被引用的 blob 不被 GC 清理
+  const keepFile = join(src, "keep.txt");
+  writeFileSync(keepFile, "keep me", "utf8");
+  const rKeep = await core.captureFileSnapshot(keepFile);
+  const keepBlob = join(core.snapshotsDir(), `${rKeep.ref.hash}.gz`);
+  utimesSync(keepBlob, old, old);
+  core.appendRecord(rec({ sessionId: "gc-keep", callId: "c1", snapshots: [{ path: "keep.txt", ...rKeep.ref }] }));
+  const g3 = await core.gcSnapshots();
+  assert.equal(g3.removed, 0);
+  assert.equal(existsSync(keepBlob), true);
+  // clearSnapshots 清空快照目录（含已被引用的 blob）
+  const c = await core.clearSnapshots();
+  assert.equal(c.removed, 1);
+  assert.equal(existsSync(keepBlob), false);
+  assert.equal((await core.snapshotUsage()).files, 0);
 });
