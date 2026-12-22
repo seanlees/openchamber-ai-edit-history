@@ -1,0 +1,49 @@
+{
+  "name": "ai-edit-history",
+  "version": "1.0.0",
+  "description": "AI Edit History: records every AI file edit (write/edit/patch/delete) to a local JSONL journal from an OpenCode plugin and replays them in an OpenChamber panel. Forked from openchamber-svn-changes (AI Edit Replay only).",
+  "license": "MIT",
+  "author": "laughingCavin (original openchamber-svn-changes) and contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seanlees/openchamber-ai-edit-history.git"
+  },
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.11.1"
+    },
+    "id": "ai-edit-history",
+    "name": "AI 修改记录",
+    "icon": "file-list-2",
+    "contributes": {
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "panel": {
+        "entry": "panel/index.html"
+      },
+      "opencodePlugin": "plugin"
+    }
+  },
+  "scripts": {
+    "build": "npm run build:plugin && npm run build:service && npm run build:panel",
+    "build:plugin": "node scripts/build.mjs plugin",
+    "build:service": "node scripts/build.mjs service",
+    "build:panel": "node scripts/build.mjs panel",
+    "check": "node scripts/verify.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.11.1",
+    "highlight.js": "^11.12.0",
+    "markdown-it": "^15.0.3"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "jsdom": "^31.3.0"
+  }
+}

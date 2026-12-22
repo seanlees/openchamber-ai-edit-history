@@ -1,0 +1,18 @@
+# 依赖
+node_modules/
+
+# 日志与临时目录
+*.log
+*.log.1
+.tmp/
+
+# 本地手动测试文件（非项目内容）
+/manual-test.md
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
