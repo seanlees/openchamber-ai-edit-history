@@ -1,6 +1,6 @@
 {
   "name": "ai-edit-history",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "AI Edit History: records every AI file edit (write/edit/patch/delete) to a local JSONL journal from an OpenCode plugin and replays them in an OpenChamber panel. Forked from openchamber-svn-changes (AI Edit Replay only).",
   "license": "MIT",
   "author": "laughingCavin (original openchamber-svn-changes) and contributors",

@@ -518,7 +518,7 @@ test("plugin/package.json 与产物形态", async () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, "plugin", "package.json"), "utf8"));
   assert.deepEqual(pkg, {
     name: "ai-edit-history-opencode-plugin",
-    version: "1.0.0",
+    version: "2.0.0",
     license: "MIT",
     type: "module",
     main: "index.js",
